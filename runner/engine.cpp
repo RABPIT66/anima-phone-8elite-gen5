@@ -19,7 +19,7 @@
 struct Cancel {};
 struct RefF { S rgb, mod, set; int max; S read; float bias = 0; };
 struct UL { S file, tab; float s; };
-struct Job { int W = 1024, H = 1024, steps = 0; float ns = 1, cfg = 1.0f; S prompt, neg, model, plan = "sp8", base = "g_none", loraid, refid, out; uint64_t seed = 0; bool all = false, negpip = false, onepass = false; std::vector<RefF> refs; std::vector<UL> loras; };
+struct Job { int W = 1024, H = 1024, steps = 0; float ns = 1, cfg = 1.0f, refFidelity = 1.0f; S prompt, neg, model, plan = "sp8", base = "g_none", loraid, refid, out; uint64_t seed = 0; bool all = false, negpip = false, onepass = false; std::vector<RefF> refs; std::vector<UL> loras; };
 
 static std::mutex om;
 static std::atomic<bool> stopf{false};
@@ -93,6 +93,7 @@ static Job readJob(S p) {
     else if (k == "size") i >> j.W >> j.H;
     else if (k == "steps") i >> j.steps;
     else if (k == "cfg") i >> j.cfg;
+    else if (k == "fidelity") i >> j.refFidelity;
     else if (k == "negpip") { int v = 0; i >> v; j.negpip = v != 0; }
     else if (k == "onepass") { int v = 0; i >> v; j.onepass = v != 0; }
     else if (k == "model") i >> j.model;
@@ -523,13 +524,25 @@ struct Engine {
       both(KV);
     }
     if (ref) say("@t REFERENCE %.0f", tr + ms(tq));
+    float condRb[4][NR], uncondRb[4][NR];
+    for (int g = 0; g < 4; g++) {
+      std::fill(condRb[g], condRb[g] + NR, -1000.f);
+      std::fill(uncondRb[g], uncondRb[g] + NR, -1000.f);
+    }
+    const float refFid = std::clamp(j.refFidelity, 0.0f, 1.0f);
     if (ref) {
       int tot = s->sl[s->nsl - 1].at + s->sl[s->nsl - 1].n;
+      const float uncondDelta = (refFid >= 0.999f) ? -1000.f : (refFid <= 0.001f ? 0.f : std::log(1.0f - refFid));
       for (int r = 0; r < nr; r++) {
         const Slot& l = s->sl[r];
-        for (int g = l.all ? 0 : 2; g < 3; g++) std::fill(s->rb[g] + l.at, s->rb[g] + l.at + l.n, j.refs[r].bias);
+        for (int g = l.all ? 0 : 2; g < 3; g++) {
+          std::fill(condRb[g] + l.at, condRb[g] + l.at + l.n, j.refs[r].bias);
+          const float ub = (j.refs[r].bias <= -500.f || uncondDelta <= -500.f) ? -1000.f : (j.refs[r].bias + uncondDelta);
+          std::fill(uncondRb[g] + l.at, uncondRb[g] + l.at + l.n, ub);
+        }
       }
-      say("refs %d tokens %d", nr, tot);
+      memcpy(s->rb, condRb, sizeof s->rb);
+      say("refs %d tokens %d fidelity %.2f", nr, tot, refFid);
     }
 
     const int NS = P.size(), baseNS = baseP.size();
@@ -636,16 +649,34 @@ struct Engine {
         );
         V vCur(lat.size());
         const char* modeTag = "cond";
+        auto applyStepCondRb = [&]() {
+          if (!ref) return;
+          const float stepFrac = (NS > 1) ? ((float)q / (float)(NS - 1)) : 0.f;
+          const float cutoff = 0.35f + 0.65f * refFid;
+          if (refFid < 0.999f && stepFrac > cutoff) {
+            const float lateDelta = std::log(std::max(0.05f, refFid));
+            for (int g = 0; g < 4; g++) {
+              for (int k = 0; k < NR; k++) {
+                s->rb[g][k] = (condRb[g][k] <= -500.f) ? -1000.f : (condRb[g][k] + lateDelta);
+              }
+            }
+          } else {
+            memcpy(s->rb, condRb, sizeof s->rb);
+          }
+        };
         if (freshUncond) {
           V vc(lat.size()), vu(lat.size());
+          applyStepCondRb();
           memcpy(s->ctx, ctx.data(), sizeof s->ctx); memcpy(s->ctxv, ctxv.data(), sizeof s->ctxv);
           embed(prev, L, N, GW, &fil[fz]); s->res = z; s->hold = z;
           x = call(0, GEN); y = call(1, GEN);
           project(&vc, true);
+          if (ref) memcpy(s->rb, uncondRb, sizeof s->rb);
           memcpy(s->ctx, uctx.data(), sizeof s->ctx); memcpy(s->ctxv, uctx.data(), sizeof s->ctxv);
           embed(prev, L, N, GW, &fil[fz]); s->res = z; s->hold = lvl(q + 1);
           x += call(0, GEN); y += call(1, GEN);
           project(&vu, false);
+          if (ref) memcpy(s->rb, condRb, sizeof s->rb);
           // APG (Adaptive Projected Guidance): 직교 성분(태그·화풍 방향)은 100% 보존, 평행 과포화 성분만 0.5배 완화
           lastDelta.resize(lat.size());
           double dotDvc = 0.0, normVc2 = 1e-8;
@@ -678,6 +709,7 @@ struct Engine {
           modeTag = "cfg";
           cfgStepIdx++;
         } else if (stepEligible && hasDelta && lastDelta.size() == lat.size()) {
+          applyStepCondRb();
           memcpy(s->ctx, ctx.data(), sizeof s->ctx); memcpy(s->ctxv, ctxv.data(), sizeof s->ctxv);
           embed(lat, L, N, GW, &fil[fz]); s->res = z; s->hold = lvl(q + 1);
           x = call(0, GEN); y = call(1, GEN);
@@ -688,6 +720,7 @@ struct Engine {
           modeTag = "cfg-cache";
           cfgStepIdx++;
         } else {
+          applyStepCondRb();
           if (useCfg) { memcpy(s->ctx, ctx.data(), sizeof s->ctx); memcpy(s->ctxv, ctxv.data(), sizeof s->ctxv); }
           embed(lat, L, N, GW, &fil[fz]); s->res = z; s->hold = lvl(q + 1);
           x = call(0, GEN); y = call(1, GEN);

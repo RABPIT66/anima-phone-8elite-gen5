@@ -20,6 +20,7 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.ln
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -342,6 +343,7 @@ class NpuBackend(private val context: Context) : AnimaBackend {
             "seed ${req.seed}", "size ${req.size.width} ${req.size.height}",
             "steps ${req.steps.coerceIn(4, 30)}",
             "cfg ${"%.2f".format(Locale.ROOT, req.cfg.coerceIn(1.0f, 7.0f))}",
+            "fidelity ${"%.2f".format(Locale.ROOT, req.refFidelity.coerceIn(0.0f, 1.0f))}",
             "negpip ${if (req.useNegPip) 1 else 0}",
             "onepass ${if (req.onePass) 1 else 0}",
             // 512급은 작은 그래프 하나로 처음부터 끝까지 그린다. 768·1024급은 앞 스텝을 절반 크기로 그린다
@@ -379,7 +381,9 @@ class NpuBackend(private val context: Context) : AnimaBackend {
             val mode = modes[i]
             // 두 캐릭터: 캐릭터용 변조값이 옷과 눈 색을 더 잘 지킨다. 읽는 블록은 원본 SnapRef처럼 줄이지 않는다
             val duo = two && mode.mode.character
-            lines += "ref $out ${if (duo) "refmods_char.bin" else mode.mods} ${if (duo) "r_duo" else mode.ref} ${shares[i].tokens} ${if (duo) "all" else mode.read} ${shares[i].bias}"
+            val strength = ref.strength.coerceIn(0f, 2f)
+            val effectiveBias = if (strength <= 0.001f) -1000f else shares[i].bias + ln(strength.toDouble()).toFloat()
+            lines += "ref $out ${if (duo) "refmods_char.bin" else mode.mods} ${if (duo) "r_duo" else mode.ref} ${shares[i].tokens} ${if (duo) "all" else mode.read} ${"%.4f".format(Locale.ROOT, effectiveBias)}"
         }
         // 다시 쓰는 것은 그림을 인코딩한 값뿐이라 그림과 크기(자리 수)만 같으면 된다
         if (modes.isNotEmpty()) lines += "refid ${hash(req.references.mapIndexed { i, r -> "${r.image} ${r.image.path?.let(::File)?.lastModified()} ${shares[i].tokens}" }.joinToString())}"

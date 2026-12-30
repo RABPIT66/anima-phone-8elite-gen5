@@ -11,7 +11,9 @@ import app.anima.phone.backend.KagamiStore
 import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.PushbackInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
@@ -56,28 +58,35 @@ class KagamiTagger(
     private val context: Context,
     val store: KagamiStore,
 ) {
-    private val libs = File(context.applicationInfo.nativeLibraryDir)
+    private val libs = File(context.applicationInfo.nativeLibraryDir ?: "")
     private val work = File(context.cacheDir, "kagami")
     @Volatile private var cachedTaxonomy: Map<String, String>? = null
 
     val binaryAvailable: Boolean
-        get() = File(libs, BINARY_NAME).let { it.isFile && it.canExecute() }
+        get() = libs.path.isNotEmpty() && File(libs, BINARY_NAME).let { it.isFile && it.canExecute() }
 
-    private fun loadTaxonomy(): Map<String, String> {
+    internal fun loadTaxonomy(): Map<String, String> {
         cachedTaxonomy?.let { return it }
         val loaded = runCatching {
             val map = HashMap<String, String>(130_000)
-            context.assets.open(WD_TAXONOMY_ASSET).use { raw ->
-                GZIPInputStream(raw, 1 shl 15).use { gz ->
-                    BufferedReader(InputStreamReader(gz, Charsets.UTF_8)).use { br ->
-                        var line = br.readLine()
-                        while (line != null) {
-                            val tab = line.indexOf('\t')
-                            if (tab > 0 && tab < line.length - 1) {
-                                map[line.substring(0, tab)] = line.substring(tab + 1)
-                            }
-                            line = br.readLine()
+            // aapt2는 .gz 에셋을 빌드 시 자동 압축 해제하며 확장자를 제거(wd_taxonomy.tsv)한다.
+            // APK 런타임(wd_taxonomy.tsv)과 Robolectric 테스트(wd_taxonomy.tsv.gz) 모두 지원한다.
+            val raw: InputStream = runCatching { context.assets.open(WD_TAXONOMY_ASSET_PLAIN) }
+                .getOrElse { context.assets.open(WD_TAXONOMY_ASSET) }
+            PushbackInputStream(raw, 2).use { pb ->
+                val head = ByteArray(2)
+                val n = pb.read(head)
+                if (n > 0) pb.unread(head, 0, n)
+                val isGzip = n == 2 && (head[0].toInt() and 0xFF) == 0x1F && (head[1].toInt() and 0xFF) == 0x8B
+                val stream: InputStream = if (isGzip) GZIPInputStream(pb, 1 shl 15) else pb
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { br ->
+                    var line = br.readLine()
+                    while (line != null) {
+                        val tab = line.indexOf('\t')
+                        if (tab > 0 && tab < line.length - 1) {
+                            map[line.substring(0, tab)] = line.substring(tab + 1)
                         }
+                        line = br.readLine()
                     }
                 }
             }
@@ -180,6 +189,7 @@ class KagamiTagger(
 
     companion object {
         const val BINARY_NAME = "libanima_kagami.so"
+        const val WD_TAXONOMY_ASSET_PLAIN = "wd_taxonomy.tsv"
         const val WD_TAXONOMY_ASSET = "wd_taxonomy.tsv.gz"
         const val DEFAULT_THRESHOLD = 0.22f
         const val MIN_THRESHOLD = 0.01f
@@ -187,14 +197,14 @@ class KagamiTagger(
         private const val MAX_DECODE_SIDE = 1024
         private const val TIMEOUT_SECONDS = 45L
 
-        /** 워크벤치 wd-category-model.js와 동일한 15개 카테고리 순서 */
+        /** 워크벤치 wd-category-model.js와 완전 일치하는 15개 카테고리 순서 및 한국어 라벨 */
         private val BUCKET_ORDER = listOf(
             "character" to "캐릭터",
             "people" to "인물·인원",
             "appearance" to "외형·머리·눈",
             "pose" to "자세·동작",
             "expression" to "표정·시선",
-            "body" to "신체부위·표현",
+            "body" to "신체부위·관련 표현",
             "clothing" to "복장·장신구",
             "equipment" to "소품·도구",
             "scene" to "배경·구도",
@@ -202,15 +212,16 @@ class KagamiTagger(
             "bondage" to "구속",
             "tentacles" to "촉수",
             "style" to "스타일·메타",
-            "source" to "작품·작가",
+            "source" to "출처·작가",
             "unknown" to "미분류",
         )
         private val BUCKET_LABELS = BUCKET_ORDER.toMap()
         private val BUCKET_RANK = BUCKET_ORDER.mapIndexed { idx, (id, _) -> id to idx }.toMap()
 
-        /** 워크벤치 기본 인젝션 그룹: 자세·표정·인물·신체 핵심 카테고리만 기본 선택 (배경/스타일/메타/미분류 등 잡태그 제외) */
-        val PRESET_POSE_EXPR = setOf("people", "pose", "expression", "body")
-        val DEFAULT_INJECT_BUCKETS = PRESET_POSE_EXPR
+        /** 워크벤치 wd-runtime.js의 기본 5분류 (defaultCategories = people, pose, expression, body, equipment) */
+        val DEFAULT_5_BUCKETS = setOf("people", "pose", "expression", "body", "equipment")
+        val PRESET_POSE_EXPR = DEFAULT_5_BUCKETS
+        val DEFAULT_INJECT_BUCKETS = DEFAULT_5_BUCKETS
 
         private val FORCED_UNKNOWN = setOf("pointy ears", "flat chest", "collarbone", "breasts", "long pointy ears")
 

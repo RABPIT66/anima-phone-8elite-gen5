@@ -185,14 +185,31 @@ class S26UAndWorkbenchTest {
         assertEquals("clothing", byTag["school uniform"]?.bucketId)
         assertEquals("style", byTag["highres"]?.bucketId)
 
-        // 기본 자세·표정 프리셋(PRESET_POSE_EXPR)으로 필터링하면 배경/외형/복장/스타일은 제외된다
-        val poseOnly = KagamiTagger.filterByBuckets(wdParsed.tags, 0.22f, KagamiTagger.PRESET_POSE_EXPR)
+        // 기본 5분류(DEFAULT_5_BUCKETS = people, pose, expression, body, equipment)로 필터링하면 배경/외형/복장/스타일은 제외된다
+        val poseOnly = KagamiTagger.filterByBuckets(wdParsed.tags, 0.22f, KagamiTagger.DEFAULT_5_BUCKETS)
         assertEquals(listOf("1girl", "standing"), poseOnly.map { it.tag })
+        assertTrue("기본 5분류에 소품·도구(equipment) 포함", "equipment" in KagamiTagger.DEFAULT_5_BUCKETS)
         // 복장을 추가로 체크하면 school uniform이 포함된다
-        val withClothes = KagamiTagger.filterByBuckets(wdParsed.tags, 0.22f, KagamiTagger.PRESET_POSE_EXPR + "clothing")
+        val withClothes = KagamiTagger.filterByBuckets(wdParsed.tags, 0.22f, KagamiTagger.DEFAULT_5_BUCKETS + "clothing")
         assertTrue("school uniform" in withClothes.map { it.tag })
         assertFalse("indoors" in withClothes.map { it.tag })
         assertFalse("highres" in withClothes.map { it.tag })
+
+        // SnapRef Strength / Fidelity DraftStore 영속 저장 + KagamiTagger.loadTaxonomy() 검증
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val loadedTax = KagamiTagger(ctx, KagamiStore(temp.newFolder("kagami_tax"))).loadTaxonomy()
+        assertTrue("KagamiTagger.loadTaxonomy()가 10만 개 이상 태그를 읽어야 함: ${loadedTax.size}", loadedTax.size > 100_000)
+        assertEquals("appearance", loadedTax["blue hair"])
+        val draftStore = app.anima.phone.data.DraftStore(ctx)
+        val savedDraft = app.anima.phone.data.Draft(
+            prompt = "1girl, smile",
+            references = listOf(app.anima.phone.backend.Reference(android.net.Uri.parse("file:///tmp/ref1.png"), "char", 1.35f)),
+            refFidelity = 0.70f,
+        )
+        draftStore.save(savedDraft)
+        val loadedDraft = draftStore.load()
+        assertEquals(0.70f, loadedDraft.refFidelity, 1e-4f)
+        assertEquals(1.35f, loadedDraft.references.single().strength, 1e-4f)
 
         val replaced = KagamiTagger.applyToPrompt("old tag", visible, KagamiApplyMode.REPLACE_ALL, dict)
         assertFalse(replaced.contains("old tag"))

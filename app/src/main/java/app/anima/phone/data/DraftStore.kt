@@ -34,6 +34,8 @@ data class Draft(
     /** 칸 순서대로. 빈칸은 늘 뒤에만 있다 */
     val references: List<Reference> = emptyList(),
     val twoCharacters: Boolean = false,
+    /** SnapRef Fidelity (0.0~1.0, 기본 1.0) */
+    val refFidelity: Float = 1.0f,
     val loras: List<LoraItem> = emptyList(),
     /** 자동완성으로 고른 `${이름}`의 와일드카드 ID. 와카아카에서 이름이 바뀌어도 고른 것을 쓴다 */
     val wildcards: Map<String, String> = emptyMap(),
@@ -87,8 +89,15 @@ class DraftStore(context: Context) {
         val o = JSONObject()
             .put("prompt", d.prompt).put("negativePrompt", d.negativePrompt).put("seedFixed", d.seedFixed).put("seedText", d.seedText)
             .putOpt("size", d.size?.toString()).putOpt("planId", d.planId).putOpt("modelId", d.modelId)
-            .put("references", JSONArray(d.references.map { JSONObject().put("image", it.image.toString()).put("mode", it.mode) }))
-            .put("twoCharacters", d.twoCharacters).put("wildcards", JSONObject(d.wildcards)).put("count", d.count)
+            .put("references", JSONArray(d.references.map {
+                JSONObject()
+                    .put("image", it.image.toString())
+                    .put("mode", it.mode)
+                    .put("strength", it.strength.toDouble())
+            }))
+            .put("twoCharacters", d.twoCharacters)
+            .put("refFidelity", d.refFidelity.toDouble())
+            .put("wildcards", JSONObject(d.wildcards)).put("count", d.count)
             .put("steps", d.steps).put("cfg", d.cfg.toDouble())
             .put("loras", JSONArray(d.loras.map {
                 JSONObject().put("file", it.file.toString()).put("name", it.name).put("rank", it.rank)
@@ -129,6 +138,7 @@ class DraftStore(context: Context) {
             seedText = o.getString("seedText"),
             references = references(o),
             twoCharacters = o.optBoolean("twoCharacters") || text("refModeId") == OLD_TWO,
+            refFidelity = o.optDouble("refFidelity", 1.0).toFloat().coerceIn(0f, 1f),
             loras = List(loras.length()) { i ->
                 val l = loras.getJSONObject(i)
                 LoraItem(
@@ -152,8 +162,13 @@ class DraftStore(context: Context) {
         val a = o.optJSONArray("references") ?: return emptyList()
         val oldMode = o.optString("refModeId")
         val all = List(a.length()) { i ->
-            a.optJSONObject(i)?.let { Reference(Uri.parse(it.getString("image")), it.getString("mode")) }
-                ?: Reference(Uri.parse(a.getString(i)), if (oldMode == OLD_TWO || oldMode.isEmpty()) "char" else oldMode)
+            a.optJSONObject(i)?.let {
+                Reference(
+                    Uri.parse(it.getString("image")),
+                    it.getString("mode"),
+                    it.optDouble("strength", 1.0).toFloat().coerceIn(0f, 2f),
+                )
+            } ?: Reference(Uri.parse(a.getString(i)), if (oldMode == OLD_TWO || oldMode.isEmpty()) "char" else oldMode)
         }
         return if (oldMode.isEmpty() || oldMode == OLD_TWO) all else all.take(1)
     }

@@ -1270,6 +1270,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun analyzeLatestHistoryWithKagami() {
+        val latest = history.value.firstOrNull()
+        if (latest == null) {
+            playSound(UiSound.WARNING)
+            say("분석할 생성 이미지가 없습니다")
+            return
+        }
+        playSound(UiSound.SELECT)
+        analyzeImageWithKagami(Uri.fromFile(app.history.imageFile(latest.id)))
+    }
+
     fun clearKagamiAnalysis() {
         kagamiAnalyzeJob?.cancel()
         _kagamiAnalysis.value = KagamiAnalysisState.Idle
@@ -1382,6 +1393,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setRefMode(slot: Int, id: String) = edit { d ->
         d.copy(references = d.references.mapIndexed { i, r -> if (i == slot) r.copy(mode = id) else r })
     }
+    fun setRefStrength(slot: Int, strength: Float) {
+        val snapped = ((strength.coerceIn(0f, 2f) * 20f).toInt() / 20f)
+        edit { d ->
+            d.copy(references = d.references.mapIndexed { i, r -> if (i == slot) r.copy(strength = snapped) else r })
+        }
+    }
+    fun setRefFidelity(fidelity: Float) {
+        val snapped = ((fidelity.coerceIn(0f, 1f) * 20f).toInt() / 20f)
+        edit { it.copy(refFidelity = snapped) }
+    }
     fun setTwoCharacters(on: Boolean) = edit { it.copy(twoCharacters = on) }
     fun setSeedFixed(fixed: Boolean) = edit {
         it.copy(seedFixed = fixed, seedText = if (fixed && it.seedText.isEmpty()) randomSeed().toString() else it.seedText)
@@ -1426,8 +1447,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val copy = app.references.import(source)
                 val caps = readyCaps()
                 edit { d ->
-                    val mode = d.references.getOrNull(slot)?.mode ?: newMode(d, caps ?: return@edit d)
-                    d.copy(references = d.references.take(slot) + Reference(copy, mode) + d.references.drop(slot + 1))
+                    val prev = d.references.getOrNull(slot)
+                    val mode = prev?.mode ?: newMode(d, caps ?: return@edit d)
+                    val strength = prev?.strength ?: 1.0f
+                    d.copy(references = d.references.take(slot) + Reference(copy, mode, strength) + d.references.drop(slot + 1))
                 }
                 dropOldReferences()
             } catch (e: IOException) {
@@ -1440,6 +1463,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearReference(slot: Int) {
         edit { d -> d.copy(references = d.references.filterIndexed { i, _ -> i != slot }) }
         viewModelScope.launch { dropOldReferences() }
+    }
+
+    fun clearAllReferences() {
+        if (_draft.value.references.isEmpty()) return
+        playSound(UiSound.CANCEL)
+        edit { it.copy(references = emptyList()) }
+        viewModelScope.launch { dropOldReferences() }
+    }
+
+    fun useLatestHistoryAsReference(slot: Int) {
+        if (!mayPick()) return
+        val latest = history.value.firstOrNull()
+        if (latest == null) {
+            playSound(UiSound.WARNING)
+            say("먼저 생성된 이미지가 없습니다")
+            return
+        }
+        playSound(UiSound.SELECT)
+        setReference(slot, Uri.fromFile(app.history.imageFile(latest.id)))
     }
 
     private suspend fun dropOldReferences() {
@@ -1600,6 +1642,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             cfg = d.cfg,
             useNegPip = _useNegPip.value,
             onePass = _onePassHighRes.value,
+            refFidelity = d.refFidelity,
         )
         return GenJob(request, plan, modesOf(d, caps), loras.map { UsedLora(it.name, it.strength) }, seconds = 0, model.label)
     }

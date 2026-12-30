@@ -125,10 +125,12 @@ data class GenRequest(
     val useNegPip: Boolean = false,
     /** 고정밀 1-Pass: 전 스텝을 고해상도(768/1024) 레이턴트로 직접 생성 */
     val onePass: Boolean = false,
+    /** SnapRef Fidelity (0.0~1.0, 기본 1.0): 높을수록 원본 디테일 고정, 낮출수록 프롬프트 자유도↑ */
+    val refFidelity: Float = 1.0f,
 )
 
-/** [mode] = [RefMode.id] */
-data class Reference(val image: Uri, val mode: String)
+/** [mode] = [RefMode.id], [strength] = SnapRef 강도 (0.0~2.0, 기본 1.0) */
+data class Reference(val image: Uri, val mode: String, val strength: Float = 1.0f)
 
 /** 강도는 0~2, 기본 1 */
 data class LoraUse(val file: Uri, val strength: Float)
