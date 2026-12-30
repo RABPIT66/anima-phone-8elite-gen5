@@ -21,6 +21,8 @@ android {
     }
     // 엔진은 실행 파일이라 설치할 때 풀려 있어야 한다(lib*.so 이름이어야 풀린다)
     packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += "**/*.so" } }
+    // WebP .pak와 gzip .acov는 이미 압축돼 있어 무압축 저장해 O(1) 랜덤 액세스(openFd)를 지원한다
+    androidResources { noCompress += listOf("pak", "acov") }
     sourceSets["main"].jniLibs.directories += layout.buildDirectory.dir("engine-libs").get().asFile.path
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -67,15 +69,19 @@ dependencies {
     robolectricSdk("org.robolectric:android-all-instrumented:15-robolectric-14663667-2-i7")
 }
 
-// 엔진 실행 파일과 NPU 라이브러리: ../runner(빌드는 runner/build.sh), ../pkg에서 모은다
+// 엔진 실행 파일(engine, 선택적 kagami)과 NPU 라이브러리(Snapdragon 8 Elite Gen 5 / HTP v81): ../runner, ../pkg에서 모은다
 val copyEngineLibs = tasks.register<Sync>("copyEngineLibs") {
     into(layout.buildDirectory.dir("engine-libs/arm64-v8a"))
-    from("../runner") { include("engine"); rename { "libanima_$it.so" } }
+    from("../runner") { include("engine", "kagami"); rename { "libanima_$it.so" } }
     from("../pkg/ort-android/jni/arm64-v8a") { include("libonnxruntime.so") }
-    from("../pkg/qnn-runtime-2.53/jni/arm64-v8a") { include("libQnnHtp.so", "libQnnSystem.so", "libQnnHtpV73Stub.so", "libQnnHtpV73Skel.so") }
+    from("../pkg/qnn-runtime-2.53/jni/arm64-v8a") { include("libQnnHtp.so", "libQnnSystem.so", "libQnnHtpV81Stub.so", "libQnnHtpV81Skel.so") }
     doLast {
-        val missing = listOf("libanima_engine.so", "libonnxruntime.so", "libQnnHtp.so", "libQnnSystem.so", "libQnnHtpV73Stub.so", "libQnnHtpV73Skel.so").filterNot { destinationDir.resolve(it).exists() }
-        if (missing.isNotEmpty()) logger.warn("경고: $missing 이(가) 없어 이 APK로는 그림을 만들 수 없습니다. MAINTENANCE.md의 '준비'와 '빌드'를 보세요.")
+        val required = listOf("libanima_engine.so", "libonnxruntime.so", "libQnnHtp.so", "libQnnSystem.so", "libQnnHtpV81Stub.so", "libQnnHtpV81Skel.so")
+        val missing = required.filterNot { destinationDir.resolve(it).exists() }
+        if (missing.isNotEmpty()) logger.warn("경고: $missing 이(가) 없어 이 APK로는 S26U NPU 그림을 만들 수 없습니다. MAINTENANCE.md와 PORTING_S26U.md를 보세요.")
+        if (!destinationDir.resolve("libanima_kagami.so").exists()) {
+            logger.info("안내: 선택 항목인 libanima_kagami.so가 아직 빌드되지 않았습니다. Kagami-24k 분석을 쓰려면 'REL=1 bash runner/build.sh engine kagami'로 함께 빌드하세요.")
+        }
     }
 }
 tasks.named("preBuild") { dependsOn(copyEngineLibs) }

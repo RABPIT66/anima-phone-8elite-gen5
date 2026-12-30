@@ -63,18 +63,21 @@ fun TopBar(
     onBack: (() -> Unit)? = null,
     /** 화면을 떠나는 게 아니라 고르기 같은 상태만 끝낼 때. 화살표 대신 ×로 보인다 */
     closes: Boolean = false,
+    leading: (@Composable () -> Unit)? = null,
     tag: @Composable () -> Unit = {},
     action: @Composable () -> Unit = {},
 ) {
     Row(
         Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars).heightIn(min = 56.dp)
-            .padding(start = if (onBack == null) 16.dp else 4.dp, end = 4.dp),
+            .padding(start = if (onBack == null && leading == null) 16.dp else 4.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (onBack != null) {
             IconButton(onBack) {
                 if (closes) Icon(painterResource(R.drawable.ic_close), "선택 끝내기") else Icon(painterResource(R.drawable.ic_back), "뒤로")
             }
+        } else if (leading != null) {
+            leading()
         }
         Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
         tag()
@@ -96,7 +99,7 @@ fun BottomBar(content: @Composable () -> Unit) {
 
 @Composable
 fun PrimaryButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
-    Button(onClick, modifier.fillMaxWidth().heightIn(min = 52.dp), enabled, shape = MaterialTheme.shapes.medium) { Text(text) }
+    Button(onClick, modifier.fillMaxWidth().heightIn(min = 46.dp), enabled, shape = MaterialTheme.shapes.medium) { Text(text) }
 }
 
 /** 누를 수 있는 글자. TextButton은 좌우 여백 때문에 다른 글자와 줄이 안 맞아 직접 만들었다. */

@@ -64,7 +64,7 @@ class FakeBackend(private val context: Context, private val timeScale: Float = 1
         val models = MODELS.map { (id, label) -> missing(id).let { m -> ModelChoice(id, label, m.isEmpty(), m.sumOf { it.size }, own(id).sumOf { it.size }) } }
         val extras = scenario != FakeScenario.NO_EXTRAS
         return Capabilities(
-            sizes = SIZES.flatMap { g -> g.options.map { it.size } },
+            sizes = SIZES.asReversed().flatMap { g -> g.options.map { it.size } },
             plans = PLANS,
             deviceSupported = scenario != FakeScenario.UNSUPPORTED_DEVICE,
             refModes = if (extras) REF_MODES else emptyList(),
@@ -214,7 +214,26 @@ class FakeBackend(private val context: Context, private val timeScale: Float = 1
 
     /** [fresh]면 참조 그림을 처음 읽는 것으로 친다. */
     private fun timeline(req: GenRequest, fresh: Boolean = false): List<Slice>? {
-        val steps = (if (req.size.width * req.size.height <= 512 * 512) SMALL_STEP_MILLIS else STEP_MILLIS)[req.planId] ?: return null
+        val pixels = req.size.width * req.size.height
+        val baseSteps = when {
+            pixels <= 512 * 512 -> SMALL_STEP_MILLIS
+            pixels <= 768 * 768 + 64 * 64 -> MEDIUM_STEP_MILLIS
+            else -> STEP_MILLIS
+        }[req.planId] ?: return null
+        val nSteps = req.steps.coerceIn(4, 30)
+        val useCfg = req.cfg > 1.01f
+        val hiCount = when {
+            pixels <= 512 * 512 -> 0
+            nSteps <= 7 -> 2
+            nSteps <= 13 -> 3
+            else -> minOf(5, 3 + (nSteps - 12) / 4)
+        }
+        val loCount = (nSteps - hiCount).coerceAtLeast(1)
+        val steps = if (nSteps == baseSteps.size && !useCfg) baseSteps else List(nSteps) { i ->
+            val base = baseSteps[i * baseSteps.size / nSteps]
+            val freshUncond = useCfg && i < loCount && (i < 3 || loCount <= 4 || (loCount >= 6 && (i - 2) % 2 == 0))
+            if (freshUncond) base * 2 else base
+        }
         return buildList {
             add(Slice(Stage.TEXT, 1, 1, 3500))
             if (req.loras.isNotEmpty()) add(Slice(Stage.LORA, 1, 1, 800))
@@ -345,16 +364,21 @@ class FakeBackend(private val context: Context, private val timeScale: Float = 1
             "sp8" to List(5) { 1200L } + List(3) { 5600L },
         )
         val SMALL_STEP_MILLIS = mapOf("sp8" to List(8) { 950L })
+        val MEDIUM_STEP_MILLIS = mapOf("sp8" to List(5) { 1100L } + List(3) { 4300L })
 
         val MODELS = linkedMapOf(ModelStore.FIRST to "터보 0.2", "turbo-v1.1" to "터보 1.1", "turbo-v1.2" to "터보 1.2", "turbo-v1.2b" to "터보 1.2b")
         val SIZES = listOf(
-            SizeGroup("1024", "1024급", 36, listOf(
-                SizeOption("1:1", Size(1024, 1024)), SizeOption("2:3", Size(832, 1216)), SizeOption("3:2", Size(1216, 832)),
-                SizeOption("9:16", Size(768, 1344)), SizeOption("16:9", Size(1344, 768)),
-            )),
             SizeGroup("512", "512급", 21, listOf(
                 SizeOption("1:1", Size(512, 512)), SizeOption("2:3", Size(384, 576)), SizeOption("3:2", Size(576, 384)),
                 SizeOption("9:16", Size(384, 672)), SizeOption("16:9", Size(672, 384)),
+            )),
+            SizeGroup("768", "768급", 32, listOf(
+                SizeOption("1:1", Size(768, 768)), SizeOption("2:3", Size(640, 960)), SizeOption("3:2", Size(960, 640)),
+                SizeOption("9:16", Size(576, 1024)), SizeOption("16:9", Size(1024, 576)),
+            )),
+            SizeGroup("1024", "1024급", 36, listOf(
+                SizeOption("1:1", Size(1024, 1024)), SizeOption("2:3", Size(832, 1216)), SizeOption("3:2", Size(1216, 832)),
+                SizeOption("9:16", Size(768, 1344)), SizeOption("16:9", Size(1344, 768)),
             )),
         )
     }

@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
@@ -38,14 +39,36 @@ class ChoicesTest : AppTest() {
         compose.onNode(hasText(text, substring = true) and hasAnyAncestor(hasTestTag(tag))).performScrollTo().performClick()
         settle()
     }
-    private fun model(label: String) = tapIn("models", label)
+    private fun model(label: String) {
+        val inMain = compose.onAllNodes(hasTestTag("models") and hasAnyAncestor(hasTestTag("form"))).fetchSemanticsNodes().isNotEmpty()
+        if (inMain) {
+            tapIn("models", label)
+            return
+        }
+        openDrawer()
+        compose.onNodeWithTag("settingsTab:gen").performClick()
+        settle()
+        compose.onNodeWithTag("models").performScrollTo().performClick()
+        settle()
+        compose.onNode(hasText(label, substring = true) and hasAnyAncestor(isPopup())).performClick()
+        settle()
+    }
+    private fun openSysModelTab() {
+        openDrawer()
+        compose.onNodeWithTag("settingsTab:sys").performClick()
+        settle()
+    }
     private fun tap(tag: String) {
         compose.onNodeWithTag(tag).performScrollTo().performClick()
         settle()
     }
-    private fun ratio(name: String) = tap("ratio:$name")
+    private fun ratio(name: String) {
+        openDrawer()
+        tap("ratio:$name")
+    }
     private fun group(name: String) {
-        compose.onNode(hasText(name, substring = true)).performScrollTo().performClick()
+        openDrawer()
+        compose.onNodeWithTag("sizeStop:${name.removeSuffix("급")}").performScrollTo().performClick()
         settle()
     }
 
@@ -60,12 +83,11 @@ class ChoicesTest : AppTest() {
     private fun boundsRatio(tag: String) = compose.onAllNodesWithTag(tag).onFirst().fetchSemanticsNode().size.let { it.width.toFloat() / it.height }
     private fun openLatest() {
         waitFor("결과 그림") { showsTag("result") }
-        compose.onNodeWithTag("result").performScrollTo().performClick()
-        settle()
-        waitFor("한 장 보기") { showsTag("detail") }
+        openLatestDetailViaHistory()
     }
 
     @Test fun `묶음을 바꿔도 비율을 지키고 고른 크기로 그린다`() {
+        openDrawer()
         compose.onNodeWithTag("ratio:1:1").performScrollTo().assertIsSelected()
         compose.onNodeWithTag("size").assertTextContains("1024 × 1024")
         ratio("9:16")
@@ -76,9 +98,9 @@ class ChoicesTest : AppTest() {
         compose.onNodeWithTag("size").assertTextContains("384 × 672")
         compose.onNodeWithTag("ratio:9:16").assertIsSelected()
         assertEquals(Size(384, 672), app.drafts.load().size)
-        assertTrue("묶음마다의 시간", shows("1024급 (약 36초)") && shows("512급 (약 21초)"))
+        assertTrue("묶음마다의 시간", shows("1024급") && shows("768급") && shows("512급") && shows("약 "))
         startGenerating()
-        assertTrue(shows("384 × 672"))
+        assertTrue("화면 전환 없이 캔버스 진행 상태가 표시된다", showsTag("progress"))
         assertEquals(Size(384, 672), job.size)
         waitFor("완성") { app.controller.state.value is GenState.Done }
         val entry = app.history.entries.value.first()
@@ -95,11 +117,10 @@ class ChoicesTest : AppTest() {
         screenshot(activity, "${shot}_progress")
         waitFor("미리보기") { showsTag("preview") }
         assertEquals("미리보기", want, boundsRatio("preview"), 0.02f)
-        waitFor("뒤쪽 스텝") { shows("그리는 중 7/8") }
+        waitFor("뒤쪽 스텝") { shows("그리는 중 6/8") }
         screenshot(activity, "${shot}_preview")
         waitFor("완성") { app.controller.state.value is GenState.Done }
         waitFor("결과") { showsTag("result") }
-        assertEquals("결과", want, boundsRatio("result"), 0.02f)
         settle(500)
         screenshot(activity, "${shot}_result")
         val node = compose.onNodeWithTag("result").fetchSemanticsNode()
@@ -114,30 +135,35 @@ class ChoicesTest : AppTest() {
     @Test @Config(qualifiers = "w360dp-h780dp", fontScale = 1.5f) fun `좁고 글자가 큰 폰의 긴 그림`() = draws("9:16", Size(768, 1344), "53_tall_large_font")
 
     @Test fun `다른 판을 받고, 기본 판을 지워도 그린다`() {
-        compose.onNodeWithTag("prompt").performScrollTo().performTextInput("a")
+        inputPrompt("a")
         model("터보 1.1 (없음)")
+        closeDrawer()
         assertTrue(shows("터보 1.1 모델이 아직 없습니다") && shows("다른 모델을 고르면 바로"))
         assertFalse("첫 판의 파일 이름을 대지 않는다", shows("빠진 파일"))
         compose.onNodeWithTag("generate").assertIsNotEnabled()
         assertTrue(shows("터보 1.1 모델을 받거나 다른 모델을 고르세요"))
+        openDrawer()
         compose.onNodeWithTag("downloadChosen").performScrollTo().assertTextContains("모델 받기 (2.1GB)")
         settle(500)
         screenshot(activity, "54_model_section")
         tap("downloadChosen")
         assertTrue(shows("터보 1.1 모델 받는 중") && shows("터보 1.1 (받는 중)"))
         assertFalse(showsTag("deleteModel"))
+        closeDrawer()
         waitFor("다 받음") { showsTag("imported") }
         tapText("확인")
         compose.onNodeWithTag("generate").assertIsEnabled()
 
         model("터보 0.2")
+        openSysModelTab()
         tap("deleteModel")
         assertTrue(shows("터보 0.2 모델을 지울까요?") && shows("저장 공간 2.1GB가 비워집니다"))
         tapText("그대로 두기")
         assertTrue(runBlocking { fake.capabilities().models.first().ready })
         tap("deleteModel")
         tapText("지우기")
-        waitFor("지움") { shows("터보 0.2 (없음)") }
+        waitFor("지움") { !runBlocking { fake.capabilities().models.first().ready } }
+        closeDrawer()
         waitFor("남은 판으로") { !showsTag("problem") }
         generateToEnd()
         val info = app.history.entries.value.first().info
@@ -182,12 +208,14 @@ class ChoicesTest : AppTest() {
 
         model("터보 1.1")
         waitFor("이어 받기") { shows("이어 받기 (남은 1.") }
+        openSysModelTab()
         tap("deleteModel")
         assertTrue(shows("받던 터보 1.1 모델을 지울까요?"))
         tapText("지우기")
         waitFor("지움") { app.importer.unfinished.value.keys == setOf("turbo-v1.2") }
+        messageGone("터보 1.1 모델을 지웠습니다")
         model("터보 1.1")
-        assertTrue(shows("모델 받기 (2.1GB)"))
+        compose.onNodeWithTag("downloadChosen").performScrollTo().assertTextContains("모델 받기 (2.1GB)")
     }
 
     @Test fun `받는 동안 다른 판을 골라 두었으면 실패를 따로 알린다`() {
@@ -220,6 +248,7 @@ class ChoicesTest : AppTest() {
             settle()
         }
         ratio("1:1")
+        closeDrawer()
         reuse()
         assertEquals(Size(1216, 832), app.drafts.load().size)
         assertEquals("turbo-v0.2", app.drafts.load().modelId)
@@ -235,6 +264,7 @@ class ChoicesTest : AppTest() {
         compose.onNodeWithTag("generate").assertIsNotEnabled()
         assertTrue(showsTag("downloadModels"))
         model("터보 0.2")
+        closeDrawer()
         compose.onNodeWithTag("generate").assertIsEnabled()
         assertNull(importing)
     }

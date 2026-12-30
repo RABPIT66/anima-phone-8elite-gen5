@@ -162,6 +162,39 @@ class ModelDownloadTest {
         assertEquals("a.bin -", server.seen[0])
     }
 
+    @Test fun WAI_ANIMA는_별도_저장소_URL로_받고_공용파일은_기본_저장소에서_받는다() {
+        val sharedBytes = ByteArray(100) { (it + 1).toByte() }
+        val waiBytes = ByteArray(256) { (it * 7).toByte() }
+        val manifest = listOf(
+            ModelStore.Entry(sha(sharedBytes), sharedBytes.size.toLong(), "enc.onnx"),
+            ModelStore.Entry(sha(waiBytes), waiBytes.size.toLong(), "${ModelStore.WAI_ANIMA}/u0_1024_qnn.bin"),
+        )
+        val store = ModelStore(dir, manifest)
+        assertTrue(ModelStore.WAI_ANIMA in store.models)
+        Server(mapOf("enc.onnx" to sharedBytes)).use { baseServer ->
+            Server(mapOf("WAI-ANIMA/u0_1024_qnn.bin" to waiBytes)).use { waiServer ->
+                val downloader = ModelDownload(
+                    base = baseServer.base,
+                    pause = { pauses += it },
+                    resolveUrl = { entry ->
+                        if (entry.path.startsWith("${ModelStore.WAI_ANIMA}/")) {
+                            waiServer.base + "WAI-ANIMA/" + entry.path.removePrefix("${ModelStore.WAI_ANIMA}/")
+                        } else {
+                            baseServer.base + entry.path
+                        }
+                    },
+                )
+                val events = runBlocking { withTimeout(20_000) { store.download(downloader, ModelStore.WAI_ANIMA).toList() } }
+                assertEquals(ImportEvent.Done, events.last())
+                assertEquals(listOf("enc.onnx -"), baseServer.seen)
+                assertEquals(listOf("WAI-ANIMA/u0_1024_qnn.bin -"), waiServer.seen)
+                assertArrayEquals(sharedBytes, File(dir, "enc.onnx").readBytes())
+                assertArrayEquals(waiBytes, File(dir, "${ModelStore.WAI_ANIMA}/u0_1024_qnn.bin").readBytes())
+                assertEquals(emptyList<ModelStore.Entry>(), store.missing(ModelStore.WAI_ANIMA))
+            }
+        }
+    }
+
     /** 한 번에 한 요청씩 답하고 끊는 작은 서버. [seen]에는 "경로 시작 위치"가 쌓인다. */
     private class Server(files: Map<String, ByteArray>) : AutoCloseable {
         private val socket = ServerSocket(0)

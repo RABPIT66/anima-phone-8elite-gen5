@@ -26,7 +26,7 @@ import kotlinx.coroutines.flow.flowOn
 internal class ModelStore(val dir: File, private val manifest: List<Entry>) {
     data class Entry(val sha256: String, val size: Long, val path: String) {
         /** 이 파일을 쓰는 판. null이면 모든 판이 같이 쓴다. 0.2판의 파일은 처음 나온 자리(맨 위 폴더)에 그대로 있고, 다른 판은 자기 폴더에 있다 */
-        val model: String? get() = path.substringBefore('/', "").takeIf { it.startsWith("turbo-") } ?: FIRST.takeIf { OWN.matches(path) }
+        val model: String? get() = path.substringBefore('/', "").takeIf { it.startsWith("turbo-") || it == WAI_ANIMA } ?: FIRST.takeIf { OWN.matches(path) }
     }
 
     /** 고른 폴더 안의 파일 하나. 시험에서는 진짜 파일로 바꿔 끼운다. */
@@ -38,6 +38,87 @@ internal class ModelStore(val dir: File, private val manifest: List<Entry>) {
 
     /** 목록에 있는 판. 0.2가 처음이다 */
     val models = listOf(FIRST) + manifest.mapNotNull { it.model }.distinct().filter { it != FIRST }
+
+    /** 사용자가 직접 넣은 커스텀 NPU 체크포인트(예: wai-anima) 목록 */
+    fun customModels(): List<String> = dir.listFiles { f -> f.isDirectory }
+        .orEmpty()
+        .map { it.name }
+        .filter { it !in models && it != "t" && isCustomReady(it) }
+        .sorted()
+
+    fun isCustomReady(id: String): Boolean {
+        val sub = File(dir, id)
+        if (!sub.isDirectory) return false
+        return CUSTOM_REQUIRED.all { File(sub, it).let { f -> f.isFile && f.length() > 0 } }
+    }
+
+    fun customOwnBytes(id: String): Long =
+        File(dir, id).takeIf { it.isDirectory }?.walk()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+
+    fun sharedMissing(): List<Entry> {
+        val known = readVerified()
+        return manifest.filter { it.model == null }.filterNot { it in known && File(dir, it.path).length() == it.size }
+    }
+
+    /** 사용자가 컴파일한 커스텀 체크포인트 폴더(예: WAI-ANIMA QNN 변환본)를 복사한다. */
+    fun importCustom(id: String, list: () -> Map<String, Source>): Flow<ImportEvent> = flow {
+        val cleanId = id.trim().lowercase().replace(Regex("[^a-z0-9._-]"), "-")
+        if (cleanId.isEmpty() || cleanId in models || cleanId == "t") {
+            return@flow emit(ImportEvent.Failed("쓸 수 없는 커스텀 모델 이름입니다: $id"))
+        }
+        try {
+            val found = list()
+            val absent = CUSTOM_REQUIRED.filter { it !in found }
+            if (absent.isNotEmpty()) {
+                return@flow emit(
+                    ImportEvent.Failed(
+                        "NPU용으로 변환된 파일이 부족합니다(원본 safetensors는 PC에서 QNN 변환 필요): ${absent.take(3).joinToString()}" +
+                            if (absent.size > 3) " 외 ${absent.size - 3}개" else "",
+                    ),
+                )
+            }
+            val filesToCopy = found.filterKeys { it in CUSTOM_REQUIRED || CUSTOM_OPTIONAL_REGEX.matches(it) }
+            val total = filesToCopy.values.sumOf { it.size }
+            emit(ImportEvent.Progress(0, total))
+            val targetDir = File(dir, cleanId).apply { mkdirs() }
+            val room = dir.usableSpace
+            if (room < total + SPARE) {
+                return@flow emit(ImportEvent.Failed("저장 공간이 모자랍니다. ${gb(total + SPARE - room)}GB를 더 비워 주세요."))
+            }
+            var done = 0L
+            val buffer = ByteArray(1 shl 20)
+            for ((name, src) in filesToCopy) {
+                val target = File(targetDir, name)
+                val partFile = File(targetDir, "$name$PART")
+                target.parentFile?.mkdirs()
+                try {
+                    src.open().use { from ->
+                        partFile.outputStream().use { to ->
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val n = from.read(buffer)
+                                if (n < 0) break
+                                to.write(buffer, 0, n)
+                                val before = done
+                                done += n
+                                if (done / STEP != before / STEP) emit(ImportEvent.Progress(done, total))
+                            }
+                            to.fd.sync()
+                        }
+                    }
+                    replace(partFile, target)
+                } finally {
+                    partFile.delete()
+                }
+            }
+            emit(ImportEvent.Progress(total, total))
+            emit(ImportEvent.Done)
+        } catch (e: IOException) {
+            emit(ImportEvent.Failed("커스텀 모델을 복사하지 못했습니다: ${e.message}"))
+        } catch (e: SecurityException) {
+            emit(ImportEvent.Failed("고른 폴더를 읽을 권한이 없습니다."))
+        }
+    }.flowOn(Dispatchers.IO)
 
     private fun files(model: String) = manifest.filter { it.model == null || it.model == model }
 
@@ -52,6 +133,10 @@ internal class ModelStore(val dir: File, private val manifest: List<Entry>) {
 
     /** 이 판만 쓰는 파일을 지운다. 받다 만 조각도 지운다 */
     fun delete(model: String) {
+        if (model !in models) {
+            File(dir, model).deleteRecursively()
+            return
+        }
         val own = manifest.filter { it.model == model }
         writeVerified(readVerified().filter { it.path !in own.map(Entry::path) })
         own.forEach { File(dir, it.path).delete(); part(it).delete() }
@@ -67,9 +152,17 @@ internal class ModelStore(val dir: File, private val manifest: List<Entry>) {
         if (need.isEmpty()) return@flow emit(ImportEvent.Done)
         try {
             val found = list()
-            val absent = need.filter { it.path !in found }
+            fun resolve(entry: Entry): Source? {
+                found[entry.path]?.let { return it }
+                if (entry.path.startsWith("$WAI_ANIMA/")) {
+                    val fileName = entry.path.removePrefix("$WAI_ANIMA/")
+                    return found["WAI-ANIMA/$fileName"] ?: found[fileName]
+                }
+                return null
+            }
+            val absent = need.filter { resolve(it) == null }
             if (absent.isNotEmpty()) return@flow emit(ImportEvent.Failed("고른 폴더에 모델 파일이 없습니다: ${names(absent)}"))
-            val wrong = need.filter { found.getValue(it.path).size != it.size }
+            val wrong = need.filter { resolve(it)!!.size != it.size }
             if (wrong.isNotEmpty()) return@flow emit(ImportEvent.Failed("파일 크기가 다릅니다. 복사가 덜 됐거나 다른 판입니다: ${names(wrong)}"))
             dir.mkdirs()
             dir.walk().filter { it.name.endsWith(PART) }.forEach { it.delete() }
@@ -85,7 +178,7 @@ internal class ModelStore(val dir: File, private val manifest: List<Entry>) {
                 target.delete() // 옛 판을 먼저 지워야 공간이 난다
                 try {
                     val digest = MessageDigest.getInstance("SHA-256")
-                    found.getValue(entry.path).open().use { from ->
+                    resolve(entry)!!.open().use { from ->
                         part.outputStream().use { to ->
                             while (true) {
                                 currentCoroutineContext().ensureActive()
@@ -181,6 +274,15 @@ internal class ModelStore(val dir: File, private val manifest: List<Entry>) {
 
     companion object {
         const val FIRST = "turbo-v0.2"
+        const val WAI_ANIMA = "wai-anima"
+
+        private val CUSTOM_REQUIRED = listOf(
+            "p0_512.onnx", "p0_1024.onnx", "p1_512.onnx", "p1_1024.onnx",
+            "u0_1024_qnn.bin", "u1_1024_qnn.bin", "u2_1024_qnn.bin", "u3_1024_qnn.bin",
+            "final_w.bin", "sp8_mods.bin", "sp8_fmods.bin", "lo8_mods.bin", "lo8_fmods.bin",
+            "refmods_char.bin", "refmods_cs.bin", "refmods_style.bin",
+        )
+        private val CUSTOM_OPTIONAL_REGEX = Regex("""^(p[01]_768\.onnx|embed_w\.bin|(sp|lo)\d+(\.txt|_mods\.bin|_fmods\.bin))$""")
 
         /** 맨 위 폴더의 파일 가운데 0.2판만 쓰는 것: 컴파일된 블록, 마지막 층, 변조값 */
         private val OWN = Regex("""[pu]\d_\d+.*|final_w\.bin|\w+mods(_\w+)?\.bin""")

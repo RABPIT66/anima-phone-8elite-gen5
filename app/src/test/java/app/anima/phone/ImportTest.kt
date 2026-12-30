@@ -34,7 +34,7 @@ class ImportTest : AppTest() {
     }
 
     @Test fun `모델을 넣다가 멈추고 이어서 끝낸 뒤 그린다`() {
-        compose.onNodeWithTag("prompt").performScrollTo().performTextInput("a")
+        inputPrompt("a")
         choose(FakeScenario.MODEL_MISSING)
         val all = runBlocking { fake.capabilities().missingBytes }
         screenshot(activity, "20_pick_models")

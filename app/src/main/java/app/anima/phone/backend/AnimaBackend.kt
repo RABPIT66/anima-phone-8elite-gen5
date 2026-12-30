@@ -29,6 +29,15 @@ interface AnimaBackend {
 
     /** [modelId] 판에만 쓰는 파일을 지운다([ModelChoice.ownBytes]만큼 빈다). 다른 판과 같이 쓰는 파일은 남긴다. 그리거나 받는 중이면 지우지 않고 false */
     suspend fun deleteModel(modelId: String): Boolean = false
+
+    /** 사용자가 NPU용으로 컴파일한 커스텀 체크포인트 폴더(예: WAI-ANIMA)를 [modelId] 폴더로 복사한다. */
+    fun importCustomModel(modelId: String, folder: Uri): Flow<ImportEvent> = flowOf(ImportEvent.Failed("이 백엔드는 커스텀 모델을 지원하지 않습니다."))
+
+    /** 12GB+ 상주 데몬에 올려 둔 NPU·텍스트·VAE 메모리를 즉시 해제한다. */
+    fun releaseResidentMemory() {}
+
+    /** 상주 NPU 데몬이 현재 메모리에 모델을 들고 있는지 여부 */
+    fun isResidentActive(): Boolean = false
 }
 
 /** 시드는 0부터 이 값까지. 엔진이 32비트만 쓴다 */
@@ -73,7 +82,14 @@ data class SizeOption(val ratio: String, val size: Size)
  * 모델 판. [ready]면 바로 그릴 수 있다. [missingBytes] = 이 판을 쓰려면 더 받아야 하는 크기(다른 판과 같이 쓰는 파일이 없으면 그것까지),
  * [ownBytes] = 이 판만 쓰는 크기(지우면 비는 크기)
  */
-data class ModelChoice(val id: String, val label: String, val ready: Boolean, val missingBytes: Long, val ownBytes: Long)
+data class ModelChoice(
+    val id: String,
+    val label: String,
+    val ready: Boolean,
+    val missingBytes: Long,
+    val ownBytes: Long,
+    val sourcePage: String? = null,
+)
 
 /** [approxSeconds]는 모델이 올라가 있을 때의 시간. 모델 올리기와 참조 그림 읽기는 빠져 있다. */
 data class Plan(val id: String, val label: String, val steps: Int, val approxSeconds: Int)
@@ -101,6 +117,14 @@ data class GenRequest(
     val twoCharacters: Boolean = false,
     /** [ModelChoice.id]. 비어 있으면 첫째 판 */
     val modelId: String = "",
+    /** 샘플링 스텝 수 (기본 8, 4~24) */
+    val steps: Int = 8,
+    /** CFG 가이던스 스케일 (1.0 = 단일패스, >1.0 = 고속 진짜 CFG + APG) */
+    val cfg: Float = 1.0f,
+    /** CFG 1.0일 때 NegPiP 부정 프롬프트 사용 여부 (기본 false) */
+    val useNegPip: Boolean = false,
+    /** 고정밀 1-Pass: 전 스텝을 고해상도(768/1024) 레이턴트로 직접 생성 */
+    val onePass: Boolean = false,
 )
 
 /** [mode] = [RefMode.id] */

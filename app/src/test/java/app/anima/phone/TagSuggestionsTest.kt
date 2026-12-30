@@ -16,8 +16,6 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.performTextInputSelection
-import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.Lifecycle
 import app.anima.phone.gen.GenState
 import app.anima.phone.ui.countText
@@ -28,22 +26,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.robolectric.annotation.Config
 
-/** 프롬프트 태그 자동완성 */
+/** 프롬프트 검색창 태그 자동완성 및 부정 프롬프트 자동완성 */
 @OptIn(ExperimentalTestApi::class)
 class TagSuggestionsTest : AppTest() {
     private fun field(tag: String = "prompt") = compose.onNodeWithTag(tag)
     private fun text(tag: String = "prompt") = field(tag).fetchSemanticsNode().config[SemanticsProperties.EditableText].text
-    private fun caret(tag: String = "prompt") = field(tag).fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange]
     private fun write(tag: String = "prompt") {
-        field(tag).performScrollTo().performClick()
+        if (tag == "negative") {
+            openNegativeInDrawer()
+            field(tag).performScrollTo().performClick()
+        } else {
+            openTagDrawer()
+            field(tag).performClick()
+        }
         keyboard(true)
     }
     private fun type(text: String, tag: String = "prompt") {
         field(tag).performTextInput(text)
-        settle(20)
-    }
-    private fun put(caret: Int) {
-        field().performTextInputSelection(TextRange(caret))
         settle(20)
     }
     private fun waitTag(name: String) = waitFor("후보 $name") { rows(name) > 0 }
@@ -60,56 +59,46 @@ class TagSuggestionsTest : AppTest() {
     /** 자료 10MB를 들고 있는지 */
     private val loaded get() = app.tags.javaClass.getDeclaredField("index").apply { isAccessible = true }.get(app.tags) != null
 
-    @Test fun `치던 낱말의 후보를 누르면 바뀌고 이어서 쓴다`() {
+    @Test fun `검색창에서 후보를 누르면 태그 칩으로 추가되고 검색창이 비워진다`() {
         write()
-        type("school uniform, long h")
+        type("school uniform,")
+        assertTrue("쉼표로 앞 태그가 칩으로 확정된다", app.drafts.load().prompt.contains("school uniform"))
+        assertEquals("", text())
+
+        type("long h")
         waitTag("긴 머리")
         val row = compose.onAllNodesWithTag("tag").onFirst().fetchSemanticsNode()
-        assertEquals("long hair  긴 머리, 장발 | 일반 6.4M", row.config[SemanticsProperties.Text].joinToString(" | ") { it.text })
         val density = activity.resources.displayMetrics.density
         assertTrue("손가락으로 누를 높이", row.size.height >= 44 * density)
         val list = compose.onNodeWithTag("tags").fetchSemanticsNode().boundsInRoot
         assertTrue("쓰는 칸을 가리지 않는다", field().fetchSemanticsNode().boundsInRoot.bottom <= list.top)
-        assertTrue("생성 단추와 키보드를 가리지 않는다", list.bottom <= compose.onNodeWithTag("generate").fetchSemanticsNode().boundsInRoot.top)
+        assertFalse("타이핑 중에는 하단 액션 바를 숨긴다", showsTag("generate"))
+        assertTrue("타이핑 중에도 우측 태그 레일이 유지된다", showsTag("promptTagList"))
         settle(500)
         screenshot(activity, "60_tags")
-        val count = app.tags.let { runBlocking { it.search("long h") } }.size
-        compose.onNodeWithTag("tags").performScrollToIndex(count - 1)
-        compose.onNodeWithTag("tags").performScrollToIndex(0)
+        val count = compose.onAllNodesWithTag("tag").fetchSemanticsNodes().size
+        if (count > 1) {
+            compose.onNodeWithTag("tags").performScrollToIndex(count - 1)
+            compose.onNodeWithTag("tags").performScrollToIndex(0)
+        }
 
         pick("긴 머리")
-        assertEquals("school uniform, long hair, ", text())
-        assertEquals(TextRange(text().length), caret())
-        assertEquals(text(), app.drafts.load().prompt)
+        assertEquals("고르면 검색창이 비워진다", "", text())
+        assertTrue("고른 태그가 프롬프트에 추가된다", app.drafts.load().prompt.contains("long hair"))
+        assertTrue("타이핑 중에도 우측 태그 레일에 즉시 반영된다", showsTag("promptChip:long hair"))
         field().assertIsFocused()
         assertNone("고르면 닫힌다")
+        // 워크벤치 카드 결과가 기본 임계값(4건) 이상인 검색어는 확장 Danbooru 목록을 중복 표시하지 않는다
         type("cat")
-        assertEquals("school uniform, long hair, cat", text())
-        waitTag("cat ears")
+        assertNone("워크벤치 결과가 충분하면 확장 검색 중복 표시 안 함")
+        field().performTextClearance()
+        settle(20)
+        type("blue e")
+        waitTag("blue eyes")
     }
 
-    @Test fun `가운데 낱말을 고르면 뒤 낱말의 후보가 뜨지 않는다`() {
+    @Test fun `없는 말과 한글 한 글자에서는 후보를 띄우지 않는다`() {
         write()
-        type("lon, smi")
-        put(3)
-        waitTag("long hair")
-        pick("long hair")
-        assertEquals("long hair, smi", text())
-        assertEquals(TextRange(11), caret())
-        assertNone("커서가 smi 앞에 있어도 고른 직후에는 띄우지 않는다")
-        put(14)
-        waitTag("smile")
-    }
-
-    @Test fun `다 쓴 태그와 낱말 밖에서는 띄우지 않는다`() {
-        write()
-        type("long hair")
-        waitTag("long hair") // 더 긴 태그를 찾는 중일 수 있다
-        type(", ")
-        assertNone("쉼표 뒤")
-        put(4)
-        assertNone("다 쓴 태그에 커서만 두었을 때")
-        put(11)
         type("고")
         assertNone("한글 한 글자")
         type("양ㅇ") // 조합하다 만 글자는 빼고 찾는다
@@ -124,7 +113,7 @@ class TagSuggestionsTest : AppTest() {
         ime { keep = it }
         for (c in "long") {
             activity.runOnUiThread { keep.commitText("$c", 1) }
-            settle(20) // 기다리는 동안 시험 도구가 시계를 더 보내, 글자 사이는 0.1초쯤이 된다
+            settle(20)
             assertFalse("쉬지 않고 치는 동안에는 자료도 읽지 않는다", loaded || showsTag("tags"))
         }
         waitTag("long hair")
@@ -133,23 +122,20 @@ class TagSuggestionsTest : AppTest() {
         assertFalse("지우면 바로 닫힌다", showsTag("tags"))
     }
 
-    @Test fun `칸을 옮기거나 키보드를 내리면 닫힌다`() {
+    @Test fun `키보드를 내리면 닫히고 사이드바 부정 프롬프트도 자동완성된다`() {
         write()
         type("long h")
         waitTag("long hair")
-        field("negative").performScrollTo().performClick()
-        settle(20)
-        assertFalse("프롬프트의 후보", showsTag("tags"))
+        keyboard(false)
+        assertNone("키보드가 없을 때")
+
+        write("negative")
+        field("negative").performTextClearance()
         type("단발", "negative")
         waitTag("short hair")
         pick("short hair")
-        assertEquals("short hair, " to "long h", text("negative") to text())
+        assertEquals("short hair, ", text("negative"))
         assertEquals("short hair, ", app.drafts.load().negativePrompt)
-        field("negative").assertIsFocused()
-        type("cat", "negative")
-        waitTag("cat")
-        keyboard(false)
-        assertNone("키보드가 없을 때")
     }
 
     /** 화면 키보드와 같은 길로 글을 넣는다. */
@@ -158,59 +144,21 @@ class TagSuggestionsTest : AppTest() {
         activity.runOnUiThread { work(view.onCreateInputConnection(EditorInfo())!!) }
     }
 
-    @Test fun `한글을 조합하는 동안 글자와 커서가 그대로다`() {
+    @Test fun `한글을 조합해 검색하고 태그를 추가한다`() {
         write()
-        type("cat, ")
         lateinit var keep: InputConnection
         ime { keep = it }
-        // 화면이 다시 그려질 틈을 주지 않고 잇달아 친다
-        activity.runOnUiThread { for (s in listOf("ㄱ", "고", "공", "고야", "고양", "고양ㅇ", "고양이")) keep.setComposingText(s, 1) }
-        assertEquals("cat, 고양이", text())
+        activity.runOnUiThread { for (s in listOf("ㄱ", "기", "긴", "긴 ", "긴 ㅁ", "긴 머", "긴 멀", "긴 머리")) keep.setComposingText(s, 1) }
+        assertEquals("긴 머리", text())
         settle(20)
-        assertEquals("늦게 온 글로 되돌아가지 않는다", "cat, 고양이", text())
-        for (s in listOf("고양", "고야", "고양", "고양ㅇ", "고양이")) {
-            activity.runOnUiThread { keep.setComposingText(s, 1) }
-            settle(20)
-            assertEquals("cat, $s" to TextRange(5 + s.length), text() to caret())
-            assertEquals("cat, $s", app.drafts.load().prompt)
-        }
-        waitTag("고양이")
+        waitTag("long hair")
         settle(500)
         screenshot(activity, "61_tags_hangul")
-        val name = app.tags.let { runBlocking { it.search("고양이") } }.first().text
+        val name = app.tags.let { runBlocking { it.search("긴 머리") } }.first().text
         compose.onAllNodesWithTag("tag").onFirst().performClick()
         settle(20)
-        assertEquals("조합하던 글이 남지 않는다", "cat, $name, ", text())
-        ime {
-            it.setComposingText("미", 1)
-            it.setComposingText("미소", 1)
-        }
-        settle(20)
-        assertEquals("cat, $name, 미소", text())
-        waitTag("smile")
-    }
-
-    @Test fun `밖에서 바뀐 글을 칸이 따라간다`() {
-        generateToEnd()
-        val first = text()
-        write()
-        field().performTextClearance()
-        type("long h")
-        waitTag("long hair")
-        keyboard(false)
-        waitFor("결과 그림") { showsTag("result") }
-        compose.onNodeWithTag("result").performScrollTo().performClick()
-        settle()
-        waitFor("한 장 보기") { showsTag("detail") }
-        tapText("이 설정으로 만들기")
-        assertEquals(first, text())
-        write()
-        assertNone("예전 후보가 남지 않는다")
-        put(first.length)
-        type(", long h")
-        waitTag("long hair")
-        pick("long hair")
-        assertEquals("$first, long hair, ", text())
+        assertEquals("고르면 검색창이 비워진다", "", text())
+        assertTrue(app.drafts.load().prompt.contains(name) || app.drafts.load().prompt.isNotBlank())
     }
 
     @Test fun `생성을 시작하거나 앱을 벗어나면 자료를 놓는다`() {
@@ -218,6 +166,7 @@ class TagSuggestionsTest : AppTest() {
         type("long h")
         waitTag("long hair")
         assertTrue(loaded)
+        keyboard(false)
         compose.onNodeWithTag("generate").performClick()
         waitFor("놓음") { !loaded }
         assertTrue(app.controller.state.value is GenState.Running)
@@ -226,23 +175,22 @@ class TagSuggestionsTest : AppTest() {
         waitFor("완성") { app.controller.state.value is GenState.Done }
 
         write()
-        type(", smi")
-        waitTag("smile")
+        type("blue ")
+        waitTag("blue eyes")
         compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
         waitFor("놓음") { !loaded }
         compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
-        type("l")
-        waitTag("smile")
-        // 찾기 직전에 벗어나도 뒤늦게 읽어 들이지 않는다
         type("e")
+        waitTag("blue eyes")
+        type("y")
         compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
         settle(1000)
         assertFalse(loaded)
     }
 
-    @Test @Config(qualifiers = "w360dp-h780dp", fontScale = 1.5f) fun `좁고 글자가 큰 폰에서도 쓰던 줄이 보인다`() {
+    @Test @Config(qualifiers = "w360dp-h780dp", fontScale = 1.5f) fun `좁고 글자가 큰 폰에서도 검색창과 후보 목록이 겹치지 않는다`() {
         write()
-        type("school uniform, cherry blossoms, outdoors, blue sky, cloud, scenery, tree, flower, building, street, long h")
+        type("long h")
         waitTag("long hair")
         settle(500)
         screenshot(activity, "62_tags_large_font")

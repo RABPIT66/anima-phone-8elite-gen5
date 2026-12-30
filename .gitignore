@@ -6,11 +6,13 @@
 !/README.md
 !/MAINTENANCE.md
 !/PORTING.md
+!/PORTING_S26U.md
 !/LICENSE
 !/app/
 !/runner/
 !/legal/
 !/uni/
+!/tools/
 
 /app/.gradle/
 /app/.kotlin/
@@ -20,6 +22,7 @@
 /runner/*
 !/runner/build.sh
 !/runner/engine.cpp
+!/runner/kagami.cpp
 !/runner/core.h
 !/runner/prep.h
 !/runner/text.h
@@ -50,4 +53,5 @@
 *.onnx
 *.safetensors
 *.apk
+*.pak
 __pycache__/

@@ -24,7 +24,8 @@
 #include <vector>
 using clk = std::chrono::steady_clock; using V = std::vector<float>; using H = __fp16; using S = std::string;
 static double ms(clk::time_point a) { return std::chrono::duration<double, std::milli>(clk::now() - a).count(); }
-static long avail() { FILE* f = fopen("/proc/meminfo", "r"); char l[256]; long v = 0; while (fgets(l, 256, f)) if (sscanf(l, "MemAvailable: %ld", &v) == 1) break; fclose(f); return v / 1024; }
+static long avail() { FILE* f = fopen("/proc/meminfo", "r"); if (!f) return 0; char l[256]; long v = 0; while (fgets(l, 256, f)) if (sscanf(l, "MemAvailable: %ld", &v) == 1) break; fclose(f); return v / 1024; }
+static long memTotalMB() { FILE* f = fopen("/proc/meminfo", "r"); if (!f) return 0; char l[256]; long v = 0; while (fgets(l, 256, f)) if (sscanf(l, "MemTotal: %ld", &v) == 1) break; fclose(f); return v / 1024; }
 [[noreturn]] static void die(S m) { printf("[error] %s\n", m.c_str()); fflush(stdout); _exit(3); }
 static void rdto(S p, void* d, size_t n) { FILE* f = fopen(p.c_str(), "rb"); if (!f || fread(d, 1, n, f) != n) die("read " + p); fclose(f); }
 static V rd(S p, size_t n) { V v(n); rdto(p, v.data(), n * 4); return v; }
@@ -34,7 +35,7 @@ static const char* mapf(S p, size_t* n = nullptr) { int fd = open(p.c_str(), O_R
 #include "text.h"
 #include <malloc.h>
 static long statusKB(pid_t p, const char* k) { char b[64], l[256]; snprintf(b, 64, "/proc/%d/status", p); FILE* f = fopen(b, "r"); long v = 0; if (!f) return 0; size_t n = strlen(k); while (fgets(l, 256, f)) if (!strncmp(l, k, n)) { v = atol(l + n + 1); break; } fclose(f); return v / 1024; }
-template <class Fn> static void par(int n, Fn fn) { std::vector<std::thread> t; for (int k = 0; k < 4; k++) t.emplace_back([=] { for (int i = n * k / 4; i < n * (k + 1) / 4; i++) fn(i); }); for (auto& x : t) x.join(); }
+template <class Fn> static void par(int n, Fn fn) { const int T = std::min(6, std::max(1, n)); std::vector<std::thread> t; t.reserve(T); for (int k = 0; k < T; k++) t.emplace_back([=] { for (int i = n * k / T; i < n * (k + 1) / T; i++) fn(i); }); for (auto& x : t) x.join(); }
 static V dmat(int n) { V m(n * n); for (int k = 0; k < n; k++) for (int j = 0; j < n; j++) m[k * n + j] = std::cos(M_PI * k * (2 * j + 1) / (2.0 * n)) * std::sqrt((k ? 2.0 : 1.0) / n); return m; }
 static V dct(const V& x, int h, int n, bool inv) { V a = dmat(h), m = dmat(n), o(x.size()); par(16, [&](int c) { V t(h * n, 0.f); const float* p = &x[c * h * n]; float* q = &o[c * h * n]; std::fill(q, q + h * n, 0.f);
   for (int i = 0; i < h; i++) for (int k = 0; k < h; k++) { float w = inv ? a[k * h + i] : a[i * h + k]; for (int j = 0; j < n; j++) t[i * n + j] += w * p[k * n + j]; }
@@ -44,10 +45,10 @@ const int D = 2048, NR = 1024, NB = 21, HB = 14; // 512²는 블록 0~20, 1024²
 static const int RKS[10] = {128, 128, 128, 128, 128, 64, 64, 128, 128, 128}, IN[10] = {2048, 2048, 2048, 2048, 2048, 1024, 1024, 2048, 2048, 8192}, OU[10] = {2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 8192, 2048};
 const int MAXREF = 3; // 참조 그림 수. 토큰은 합쳐서 NR까지
 struct Slot { int n, gw, gh, at; bool all; char set[256]; }; // all = 블록 0~20에서 읽는다(그림체). 거짓이면 14~20(캐릭터)
-// sub = 판 폴더(모델 폴더 아래, 끝에 /. 비었으면 모델 폴더 그대로). gh·gw = 그래프(0 = 512², 1 = 1024²)마다 그리는 그림의 토큰 격자. 둘 다 0이면 정사각 32·64, 1만 0이면 1024² 그래프를 쓰지 않는다
-// one = 해상도 그래프를 하나만 올려 두고 바꿔 쓴다(NPU 메모리 3.6GB → 2.7~3.0GB). 거짓이면 둘 다 올린다(전 방식). hold = 다음에 쓸 해상도(0 = 512², 1 = 1024²)
-struct Shm { sem_t go[2], done; int op, res, slot, fail; bool one; int hold; volatile int busy[2]; double t[2]; Slot sl[MAXREF]; int nsl; bool all; char gen[256], sub[112]; int gh[2], gw[2]; float freq[67], rb[4][NR], ctx[512 * 1024], ctxv[512 * 1024], rc[4096 * 64], rs[4096 * 64], M[28 * 9 * D]; H h[3][4096 * D]; };
-enum { LOAD, REF, KV, GEN, QUIT, SET };
+// sub = 판 폴더(모델 폴더 아래, 끝에 /. 비었으면 모델 폴더 그대로). gh·gw = 그래프(0 = 512², 1 = 고해상도 768²/1024²)마다 그리는 그림의 토큰 격자. 둘 다 0이면 정사각 32·64, 1만 0이면 고해상도 그래프를 쓰지 않는다
+// one = 해상도 그래프를 하나만 올려 두고 바꿔 쓴다(NPU 메모리 3.6GB → 2.7~3.0GB). 거짓이면 공유 컨텍스트로 함께 올린다. hold = 다음에 쓸 해상도(0 = 512², 1 = 1024², 2 = 768²)
+struct Shm { sem_t go[2], done; int op, res, slot, fail; bool one, has768; int hold; volatile int busy[2]; double t[2]; Slot sl[MAXREF]; int nsl; bool all; char gen[256], sub[112]; int gh[2], gw[2]; float freq[67], rb[4][NR], ctx[512 * 1024], ctxv[512 * 1024], rc[4096 * 64], rs[4096 * 64], M[28 * 9 * D]; H h[3][4096 * D]; };
+enum { LOAD, REF, KV, GEN, QUIT, SET, UNLOAD };
 struct Lset { const char *ab, *g; size_t sab, sg, oa[28][10], ob[28][10], og[2][28][10]; };
 static Lset lset(S d, S n) { Lset l; size_t sa, sg; if (n[0] == '/') d = ""; l.ab = mapf(d + n + ".ab", &sa); l.g = mapf(d + n + ".g", &sg); l.sab = sa; l.sg = sg; size_t o = 0; for (int b = 0; b < 28; b++) for (int i = 0; i < 10; i++) { l.oa[b][i] = o; o += (size_t)IN[i] * RKS[i]; l.ob[b][i] = o; o += (size_t)OU[i] * RKS[i]; } if (o != sa) die("size " + n); o = 0; for (int z = 0; z < 2; z++) for (int b = 0; b < 28; b++) for (int i = 0; i < 10; i++) { l.og[z][b][i] = o; o += RKS[i] * 2; } if (o != sg) die("size g " + n); return l; }
 // 안 쓰는 입력 자리: 읽기만 하면 램을 쓰지 않는 0 (스텝마다 스왑에서 다시 불러오느라 다른 앱이 종료되던 것을 줄인다)
@@ -55,36 +56,46 @@ static char* zmap(size_t n) { void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE,
 static void unset(Lset& l) { if (l.ab) munmap((void*)l.ab, l.sab), munmap((void*)l.g, l.sg); l.ab = nullptr; }
 static void rope(const Shm& s, float* rc, float* rs, int N, int gw, float t0, float h0, float w0, const std::vector<int>* src = nullptr) { const int nt = (int)s.freq[0], nh = (int)s.freq[1]; const float* fq = s.freq + 3; par(N, [=](int k) { int q = src ? (*src)[k] : k; float i = q / gw + h0, j = q % gw + w0; for (int z = 0; z < 64; z++) { float w = fq[z] * (z < nt ? t0 : z < nt + nh ? i : j); rc[k * 64 + z] = std::cos(w); rs[k * 64 + z] = std::sin(w); } }); }
 static void worker(int id, Shm* s, S d) { bool swap = false; try {
-  Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "w"); std::unique_ptr<Ort::Session> ss[2]; auto mi = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault); const int b0 = id ? 14 : 0, b1 = id ? 21 : 14, n = b1 - b0; Lset gen{}, ref{}; std::vector<std::vector<H>> K(MAXREF * n), W(MAXREF * n);
+  Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "w"); std::unique_ptr<Ort::Session> ss[3]; auto mi = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault); const int b0 = id ? 14 : 0, b1 = id ? 21 : 14, n = b1 - b0; Lset gen{}, ref{}; std::vector<std::vector<H>> K(MAXREF * n), W(MAXREF * n);
   int8_t *rk[2], *rv = (int8_t*)zmap((size_t)n * D * NR); const char* zero = zmap((size_t)8192 * 128); V rks[2], rvs(n * D, 0.f); H* dump = (H*)zmap((size_t)NR * D * 4); for (int z = 0; z < 2; z++) if (z == 0 || id) { rk[z] = (int8_t*)zmap((size_t)n * D * NR); rks[z].assign(n * D, 0.f); }
-  auto load = [&](int z) { const bool cm = !getenv("NOMAP"); if (s->one) ss[1 - z].reset(); const S f = d + s->sub + "p" + std::to_string(id) + (z ? "_1024.onnx" : "_512.onnx"); size_t hk = cm ? ctxmap::on() : 0; qnnhook::only = s->one; qnnhook::use(f); auto t = clk::now();
+  static const char* const RES_SUF[3] = {"_512.onnx", "_1024.onnx", "_768.onnx"};
+  static const char* const RES_TAG[3] = {"512", "1024", "768"};
+  static const int64_t RES_TOK[3] = {1024, 4096, 2400};
+  auto load = [&](int z) { const bool cm = !getenv("NOMAP"); if (s->one) { for (int k = 0; k < 3; k++) if (k != z) ss[k].reset(); } const S f = d + s->sub + "p" + std::to_string(id) + RES_SUF[z]; size_t hk = cm ? ctxmap::on() : 0; qnnhook::only = s->one; qnnhook::use(f); auto t = clk::now();
 #ifdef QTIME
     qnnhook::tOpen = qnnhook::nowms();
 #endif
-    Ort::SessionOptions so; so.AddConfigEntry("session.disable_cpu_ep_fallback", "1"); if (!s->one) so.AddConfigEntry("ep.share_ep_contexts", "1"); so.AppendExecutionProvider("QNN", {{"backend_path", "libQnnHtp.so"}, {"htp_performance_mode", "burst"}, {"enable_htp_fp16_precision", "1"}}); ss[z] = std::make_unique<Ort::Session>(env, f.c_str(), so);
+    Ort::SessionOptions so; so.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+    if (!s->one) so.AddConfigEntry("ep.share_ep_contexts", "1");
+    so.AppendExecutionProvider("QNN", {
+      {"backend_path", "libQnnHtp.so"},
+      {"htp_performance_mode", "burst"},
+      {"enable_htp_fp16_precision", "1"},
+    }); ss[z] = std::make_unique<Ort::Session>(env, f.c_str(), so);
 #ifdef QTIME
-    printf("[qt] load p%d %s session %.0f create %.0f\n", id, z ? "1024" : "512", ms(t), qnnhook::tCreate); qnnhook::tCreate = 0;
+    printf("[qt] load p%d %s session %.0f create %.0f\n", id, RES_TAG[z], ms(t), qnnhook::tCreate); qnnhook::tCreate = 0;
 #endif
-    if (cm) { printf("[ctxmap %d] %s hooks %zu, mapped %zu (fast %d), creates %d, %.0f ms%s\n", id, z ? "1024" : "512", hk, ctxmap::used, ctxmap::fast, qnnhook::calls, ms(t), hk < 9 || (s->one && !ctxmap::used) ? ": not used" : ""); ctxmap::off(); } fflush(stdout); };
-  auto run = [&](int z, const Lset& L, H* in, H* out, int slot) { std::vector<S> ni, no; std::vector<Ort::Value> iv, ov; Ort::AllocatorWithDefaultOptions al; if (!ss[z]) load(z); auto& se = *ss[z]; const int64_t N = z ? 4096 : 1024;
+    if (cm) { printf("[ctxmap %d] %s hooks %zu, mapped %zu (fast %d), creates %d, %.0f ms%s\n", id, RES_TAG[z], hk, ctxmap::used, ctxmap::fast, qnnhook::calls, ms(t), hk < 9 || (s->one && !ctxmap::used) ? ": not used" : ""); ctxmap::off(); } fflush(stdout); };
+  auto run = [&](int z, const Lset& L, H* in, H* out, int slot) { std::vector<S> ni, no; std::vector<Ort::Value> iv, ov; Ort::AllocatorWithDefaultOptions al; if (!ss[z]) load(z); auto& se = *ss[z]; const int64_t N = RES_TOK[z]; const int lz = z ? 1 : 0;
     auto mk = [&](void* p, std::vector<int64_t> sh, ONNXTensorElementDataType ty, int sz) { size_t c = 1; for (auto v : sh) c *= v; return Ort::Value::CreateTensor(mi, p, c * sz, sh.data(), sh.size(), ty); }; const auto F = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, F16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, I8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, U16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16;
     for (size_t q = 0; q < se.GetInputCount(); q++) { S t = se.GetInputNameAllocated(q, al).get(); ni.push_back(t); int b = -1, i = -1; char c = t[0];
       if (c == 'h') iv.push_back(mk(in, {1, N, D}, F16, 2)); else if (t == "ctx" || t == "ctx_v") iv.push_back(mk(t == "ctx" ? s->ctx : s->ctxv, {1, 512, 1024}, F, 4)); else if (t == "rc" || t == "rs") iv.push_back(mk(t == "rc" ? s->rc : s->rs, {1, N, 64}, F, 4)); else if (c == 'M') { b = atoi(&t[1]); iv.push_back(mk(s->M + (size_t)b * 9 * D, {1, 9, D}, F, 4)); }
       else if (c == 'r' && t[1] == 'b') iv.push_back(mk(s->rb[atoi(&t[2])], {1, 1, NR}, F, 4));
-      else if (t.compare(0, 3, "rks") == 0) iv.push_back(mk(&rks[z][(size_t)(atoi(&t[3]) - b0) * D], {1, D, 1}, F, 4)); else if (t.compare(0, 3, "rvs") == 0) iv.push_back(mk(&rvs[(size_t)(atoi(&t[3]) - b0) * D], {1, 1, D}, F, 4)); else if (c == 'r' && t[1] == 'k') iv.push_back(mk(&rk[z][(size_t)(atoi(&t[2]) - b0) * D * NR], {1, D, NR}, I8, 1)); else if (c == 'r') iv.push_back(mk(&rv[(size_t)(atoi(&t[2]) - b0) * D * NR], {1, NR, D}, I8, 1));
-      else if (sscanf(&t[1], "%d_%d", &b, &i) == 2) { const uint16_t* g = (const uint16_t*)(L.g + L.og[z][b][i]); const bool off = !getenv("NOZMAP") && std::all_of(g, g + RKS[i], [](uint16_t v) { return !v; }); // 크기 g가 0이면 A·B는 결과에 영향이 없다
-        if (c == 'A') iv.push_back(mk((void*)(off ? zero : L.ab + L.oa[b][i]), {IN[i], RKS[i]}, I8, 1)); else if (c == 'B') iv.push_back(mk((void*)(off ? zero : L.ab + L.ob[b][i]), {RKS[i], OU[i]}, I8, 1)); else iv.push_back(mk((void*)(L.g + L.og[z][b][i]), {1, 1, RKS[i]}, U16, 2)); } else die("unknown input " + t); }
+      else if (t.compare(0, 3, "rks") == 0) iv.push_back(mk(&rks[lz][(size_t)(atoi(&t[3]) - b0) * D], {1, D, 1}, F, 4)); else if (t.compare(0, 3, "rvs") == 0) iv.push_back(mk(&rvs[(size_t)(atoi(&t[3]) - b0) * D], {1, 1, D}, F, 4)); else if (c == 'r' && t[1] == 'k') iv.push_back(mk(&rk[lz][(size_t)(atoi(&t[2]) - b0) * D * NR], {1, D, NR}, I8, 1)); else if (c == 'r') iv.push_back(mk(&rv[(size_t)(atoi(&t[2]) - b0) * D * NR], {1, NR, D}, I8, 1));
+      else if (sscanf(&t[1], "%d_%d", &b, &i) == 2) { const uint16_t* g = (const uint16_t*)(L.g + L.og[lz][b][i]); const bool off = !getenv("NOZMAP") && std::all_of(g, g + RKS[i], [](uint16_t v) { return !v; }); // 크기 g가 0이면 A·B는 결과에 영향이 없다
+        if (c == 'A') iv.push_back(mk((void*)(off ? zero : L.ab + L.oa[b][i]), {IN[i], RKS[i]}, I8, 1)); else if (c == 'B') iv.push_back(mk((void*)(off ? zero : L.ab + L.ob[b][i]), {RKS[i], OU[i]}, I8, 1)); else iv.push_back(mk((void*)(L.g + L.og[lz][b][i]), {1, 1, RKS[i]}, U16, 2)); } else die("unknown input " + t); }
     for (size_t q = 0; q < se.GetOutputCount(); q++) { S t = se.GetOutputNameAllocated(q, al).get(); no.push_back(t); if (t[0] == 'h') ov.push_back(mk(out, {1, N, D}, F16, 2)); else { int b = atoi(&t[1]) - b0; ov.push_back(mk(slot < 0 ? dump + (t[0] == 'v') * NR * D : (t[0] == 'k' ? K : W)[slot * n + b].data(), {1, NR, D}, F16, 2)); } }
     std::vector<const char*> a, o; for (auto& t : ni) a.push_back(t.c_str()); for (auto& t : no) o.push_back(t.c_str()); auto t = clk::now(); se.Run(Ort::RunOptions{nullptr}, a.data(), iv.data(), iv.size(), o.data(), ov.data(), ov.size()); s->t[id] = ms(t);
 #ifdef QTIME
-    printf("[qt] run p%d %s run %.1f exec %.1f (%d)\n", id, z ? "1024" : "512", s->t[id], qnnhook::tExec, qnnhook::nExec); fflush(stdout); qnnhook::tExec = 0; qnnhook::nExec = 0;
+    printf("[qt] run p%d %s run %.1f exec %.1f (%d)\n", id, RES_TAG[z], s->t[id], qnnhook::tExec, qnnhook::nExec); fflush(stdout); qnnhook::tExec = 0; qnnhook::nExec = 0;
 #endif
   };
   for (;;) { while (sem_wait(&s->go[id])) {}
     int hold = s->one && (s->op == GEN || s->op == REF) ? s->hold : -1; // 이 계산 다음에 쓸 해상도. 끝났다고 알리기 전에 읽어 둔다
-    if (s->op == LOAD) { auto t = clk::now(); if (s->one) load(s->hold); else for (int z : {1, 0}) load(z); mallopt(M_PURGE, 0); gen = lset(d, s->gen); s->t[id] = ms(t); }
+    if (s->op == LOAD) { auto t = clk::now(); for (auto& x : ss) x.reset(); unset(gen); if (s->one) load(s->hold); else { load(1); if (s->has768) load(2); load(0); } mallopt(M_PURGE, 0); gen = lset(d, s->gen); s->t[id] = ms(t); }
+    else if (s->op == UNLOAD) { auto t = clk::now(); for (auto& x : ss) x.reset(); unset(gen); mallopt(M_PURGE, 0); s->t[id] = ms(t); }
     else if (s->op == REF) { for (int b = 0; b < n; b++) K[s->slot * n + b].resize(NR * D), W[s->slot * n + b].resize(NR * D); Lset L = lset(d, s->sl[s->slot].set); run(0, L, s->h[id], s->h[id + 1], s->slot); unset(L); }
-    else if (s->op == SET) { unset(gen); gen = lset(d, s->gen); }
+    else if (s->op == SET) { unset(gen); gen = lset(d, s->gen); s->t[id] = 0; }
     else if (s->op == KV) { auto t0 = clk::now();      // 참조 K를 제자리로 돌리고(해상도마다) 채널별 int8로 바꾼다
       for (int z = 0; z < 2; z++) { if (z && !id) continue; const bool sq = !s->gh[0]; if (!sq && !s->gh[z]) continue; const int GH = sq ? z ? 64 : 32 : s->gh[z], GW = sq ? GH : s->gw[z]; std::vector<V> rc(MAXREF, V(NR * 64)), rs = rc; for (int q = 0; q < s->nsl; q++) rope(*s, rc[q].data(), rs[q].data(), s->sl[q].n, s->sl[q].gw, 10, std::nearbyint(GH / 2. - s->sl[q].gh / 2.), std::nearbyint(GW / 2. - s->sl[q].gw / 2.));
         par(n * 16, [&](int u) { int b = u / 16, h = u % 16; std::vector<float> o(128 * NR, 0.f); for (int q = 0; q < s->nsl; q++) { const Slot& l = s->sl[q]; for (int k = 0; k < l.n; k++) { const H* p = &K[q * n + b][(size_t)k * D + h * 128]; for (int e = 0; e < 64; e++) { float x = p[e], y = p[e + 64], c = rc[q][k * 64 + e], w = rs[q][k * 64 + e]; o[e * NR + l.at + k] = x * c - y * w; o[(e + 64) * NR + l.at + k] = x * w + y * c; } } }

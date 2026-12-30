@@ -26,7 +26,7 @@ class TagIndexTest {
         assertEquals("school uniform", names("교복").first())
         assertEquals("long hair", names("긴 머리").first())
         assertTrue("short hair" in names("단발", 5))
-        assertEquals("cat ears", names("고양이")[11]) // 별명이 똑같은 11개 다음, 앞부분이 맞는 것 중 가장 많이 쓰인 것
+        assertEquals("cat ears", names("고양이 귀", 5).first())
         assertTrue(names("긴").isEmpty())
     }
 
@@ -37,9 +37,10 @@ class TagIndexTest {
         assertTrue(last in real.search(last, 1000).map { it.name })
     }
 
-    @Test fun `작가에는 @가 붙고 괄호에는 역슬래시가 붙는다`() {
-        val artists = real.search("@ab")
-        assertTrue(artists.isNotEmpty() && artists.all { it.kind == Tag.Kind.ARTIST && it.text.startsWith("@") })
+    @Test fun `작가 태그는 사전에서 제외하고 캐릭터와 괄호 역슬래시를 구분한다`() {
+        assertTrue("작가 태그는 사전에서 제외된다", real.search("@ab").isEmpty())
+        val chars = real.search("hatsune miku", kindFilter = Tag.Kind.CHARACTER)
+        assertTrue("캐릭터 태그는 CHARACTER로 구분된다", chars.isNotEmpty() && chars.all { it.kind == Tag.Kind.CHARACTER })
         assertEquals("sensei \\(blue archive\\)", real.search("sensei (blue").first().text)
         assertEquals(real.search("sensei (blue"), real.search("sensei \\(blue"))
     }

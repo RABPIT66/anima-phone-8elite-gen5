@@ -2,6 +2,7 @@ package app.anima.phone.ui
 
 import android.app.Application
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
 import android.util.Size
@@ -13,17 +14,34 @@ import app.anima.phone.backend.ErrorCode
 import app.anima.phone.backend.FakeBackend
 import app.anima.phone.backend.FakeScenario
 import app.anima.phone.backend.GenRequest
+import app.anima.phone.backend.ImportEvent
 import app.anima.phone.backend.LoraUse
 import app.anima.phone.backend.MAX_SEED
 import app.anima.phone.backend.ModelChoice
 import app.anima.phone.backend.RefMode
 import app.anima.phone.backend.Reference
+import app.anima.phone.data.CandidateEstimate
 import app.anima.phone.data.Draft
+import app.anima.phone.data.ExprChibiManifest
+import app.anima.phone.data.ExpressionEngine
+import app.anima.phone.data.ExpressionMixerState
+import app.anima.phone.data.ExpressionSnapshot
 import app.anima.phone.data.HistoryEntry
 import app.anima.phone.data.ImageExporter
+import app.anima.phone.data.KagamiApplyMode
+import app.anima.phone.data.KagamiResult
+import app.anima.phone.data.KagamiScoredTag
+import app.anima.phone.data.KagamiTagger
 import app.anima.phone.data.LoraItem
+import app.anima.phone.data.PoseDepthMatch
+import app.anima.phone.data.PoseDepthMatcher
+import app.anima.phone.data.PoseKeypointAnnotation
 import app.anima.phone.data.PromptSource
+import app.anima.phone.data.RecommendationSort
+import app.anima.phone.data.Tag
 import app.anima.phone.data.UsedLora
+import app.anima.phone.data.WorkbenchDictionary
+import app.anima.phone.data.WorkbenchTag
 import app.anima.phone.gen.Connection
 import app.anima.phone.gen.GenJob
 import app.anima.phone.gen.GenQueue
@@ -38,6 +56,7 @@ import app.anima.phone.wildcard.stripCommentLines
 import java.io.IOException
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,6 +73,21 @@ sealed interface CapsState {
 
 /** 생성하기 전에 와일드카드를 받아 펼치는 중. [error]가 있으면 그러다 실패한 것 */
 data class Filling(val error: String? = null)
+
+/** 선택 항목인 Kagami-24k 모델 내려받기/복사 상태 */
+sealed interface KagamiTransferState {
+    data object Idle : KagamiTransferState
+    data class Running(val doneBytes: Long, val totalBytes: Long, val downloading: Boolean) : KagamiTransferState
+    data class Failed(val message: String) : KagamiTransferState
+}
+
+/** 선택 항목인 Kagami-24k 이미지 태그 분석 상태 */
+sealed interface KagamiAnalysisState {
+    data object Idle : KagamiAnalysisState
+    data class Running(val imageUri: Uri) : KagamiAnalysisState
+    data class Ready(val imageUri: Uri, val tags: List<KagamiScoredTag>, val elapsedMs: Long) : KagamiAnalysisState
+    data class Failed(val message: String) : KagamiAnalysisState
+}
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as AnimaApplication
@@ -88,11 +122,163 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val draft = _draft.asStateFlow()
 
     /** 태그와 와일드카드 이름 자동완성 */
-    val suggestions = TagSuggestions(app.tags, app.wildcards, viewModelScope, ::rememberWildcard)
+    val suggestions = TagSuggestions(
+        app.tags,
+        app.wildcards,
+        viewModelScope,
+        ::rememberWildcard,
+        workbench = app.workbench,
+        covariance = app.covariance,
+        showCovariance = { _showCovariance.value },
+        currentPrompt = { _draft.value.prompt },
+    )
+
+    private val _showCovariance = MutableStateFlow(app.settings.showCovarianceRecommendations)
+    val showCovariance = _showCovariance.asStateFlow()
+
+    private val _showAdvancedTags = MutableStateFlow(app.settings.showAdvancedTags)
+    val showAdvancedTags = _showAdvancedTags.asStateFlow()
+
+    private val _translateTags = MutableStateFlow(app.settings.translateTags)
+    val translateTags = _translateTags.asStateFlow()
+
+    private val _searchExpandThreshold = MutableStateFlow(app.settings.searchExpandThreshold)
+    val searchExpandThreshold = _searchExpandThreshold.asStateFlow()
+
+    private val _autoUncensored = MutableStateFlow(app.settings.autoUncensored)
+    val autoUncensored = _autoUncensored.asStateFlow()
+
+    private val _autoExpressionEnabled = MutableStateFlow(app.settings.autoExpressionEnabled)
+    val autoExpressionEnabled = _autoExpressionEnabled.asStateFlow()
+
+    private val _expressionEngine = MutableStateFlow<ExpressionEngine?>(null)
+    val expressionEngine = _expressionEngine.asStateFlow()
+
+    private val _exprManifest = MutableStateFlow<ExprChibiManifest?>(null)
+    val exprManifest = _exprManifest.asStateFlow()
+
+    private val _expressionMixerState = MutableStateFlow(ExpressionMixerState())
+    val expressionMixerState = _expressionMixerState.asStateFlow()
+
+    private val _expressionSnapshot = MutableStateFlow<ExpressionSnapshot?>(null)
+    val expressionSnapshot = _expressionSnapshot.asStateFlow()
+    private var expressionJob: Job? = null
+
+    private val _onePassHighRes = MutableStateFlow(app.settings.onePassHighRes)
+    val onePassHighRes = _onePassHighRes.asStateFlow()
+
+    private val _soundEnabled = MutableStateFlow(app.settings.soundEnabled)
+    val soundEnabled = _soundEnabled.asStateFlow()
+    private val soundPlayer = UiSoundPlayer(app).apply { enabled = app.settings.soundEnabled }
+
+    private val _favoriteCharacters = MutableStateFlow(app.settings.favoriteCharacters)
+    val favoriteCharacters = _favoriteCharacters.asStateFlow()
+
+    private val _historyCategories = MutableStateFlow(app.settings.historyCategories.sorted())
+    val historyCategories = _historyCategories.asStateFlow()
+
+    /** 프롬프트 되돌리기 / 다시 실행 스택 (최대 60단계) */
+    private val promptUndoStack = ArrayDeque<String>()
+    private val promptRedoStack = ArrayDeque<String>()
+    private val _canUndo = MutableStateFlow(false)
+    val canUndo = _canUndo.asStateFlow()
+    private val _canRedo = MutableStateFlow(false)
+    val canRedo = _canRedo.asStateFlow()
+
+    private fun syncUndoRedoState() {
+        _canUndo.value = promptUndoStack.isNotEmpty()
+        _canRedo.value = promptRedoStack.isNotEmpty()
+    }
+
+    /** 카드 뽑기(◇)에서 이미 한 번 뽑힌 태그 정규화 키 집합 (중복 재추첨 방지) */
+    private val drawnExcludeNorms = HashSet<String>()
+
+    fun playSound(sound: UiSound) = soundPlayer.play(sound)
+
+    override fun onCleared() {
+        soundPlayer.release()
+        super.onCleared()
+    }
+
+    /** 의존성 태그 자동 포함을 사용자가 끈 부모 태그 정규화 키 집합 (기본 비어 있음 = 모든 의존성 자동 포함 ON) */
+    private val _disabledDepParents = MutableStateFlow<Set<String>>(emptySet())
+    val disabledDepParents = _disabledDepParents.asStateFlow()
+
+    /** 가장 마지막에 추가한 태그(정규화 키) — 우측 태그 레일에서 초록색 이중 테두리로 강조 */
+    private val _lastAddedTagNorm = MutableStateFlow<String?>(null)
+    val lastAddedTagNorm = _lastAddedTagNorm.asStateFlow()
+
+    private val _kagamiEnabled = MutableStateFlow(app.settings.kagamiEnabled)
+    val kagamiEnabled = _kagamiEnabled.asStateFlow()
+
+    private val _kagamiThreshold = MutableStateFlow(app.settings.kagamiThreshold)
+    val kagamiThreshold = _kagamiThreshold.asStateFlow()
+
+    private val _keepModelResident = MutableStateFlow(app.settings.keepModelResident)
+    val keepModelResident = _keepModelResident.asStateFlow()
+
+    private val _useNegPip = MutableStateFlow(app.settings.useNegPip)
+    val useNegPip = _useNegPip.asStateFlow()
+
+    val deviceRamGb: Int get() = app.settings.displayRamGb
+    val isHighRamDevice: Boolean get() = app.settings.isHighRamDevice
+
+    private val _workbenchDict = MutableStateFlow<WorkbenchDictionary?>(null)
+    val workbenchDict = _workbenchDict.asStateFlow()
+
+    private val _covarianceReady = MutableStateFlow(false)
+    val covarianceReady = _covarianceReady.asStateFlow()
+
+    private val _covarianceEstimates = MutableStateFlow<Map<String, CandidateEstimate>>(emptyMap())
+    val covarianceEstimates = _covarianceEstimates.asStateFlow()
+
+    private val _topRecommendations = MutableStateFlow<List<CandidateEstimate>>(emptyList())
+    val topRecommendations = _topRecommendations.asStateFlow()
+
+    private val _kagamiInstalled = MutableStateFlow(app.kagamiStore.isReady())
+    val kagamiInstalled = _kagamiInstalled.asStateFlow()
+
+    private val _kagamiTransfer = MutableStateFlow<KagamiTransferState>(KagamiTransferState.Idle)
+    val kagamiTransfer = _kagamiTransfer.asStateFlow()
+
+    private val _kagamiAnalysis = MutableStateFlow<KagamiAnalysisState>(KagamiAnalysisState.Idle)
+    val kagamiAnalysis = _kagamiAnalysis.asStateFlow()
+
+    private val _poseMatcher = MutableStateFlow<PoseDepthMatcher?>(null)
+    val poseMatcher = _poseMatcher.asStateFlow()
+
+    private val _poseKeypoints = MutableStateFlow<Map<String, PoseKeypointAnnotation>>(emptyMap())
+    val poseKeypoints = _poseKeypoints.asStateFlow()
+
+    private val _showKeypoints = MutableStateFlow(true)
+    val showKeypoints = _showKeypoints.asStateFlow()
+    fun setShowKeypoints(on: Boolean) { _showKeypoints.value = on }
+
+    private val _customModelImport = MutableStateFlow<KagamiTransferState>(KagamiTransferState.Idle)
+    val customModelImport = _customModelImport.asStateFlow()
+
+    private var kagamiTransferJob: Job? = null
+    private var kagamiAnalyzeJob: Job? = null
+    private var covarianceJob: Job? = null
+    private var customModelJob: Job? = null
+
+    val kagamiBinaryAvailable: Boolean get() = app.kagami.binaryAvailable
+    val kagamiTotalBytes: Long get() = app.kagamiStore.totalBytes()
 
     private val _filling = MutableStateFlow<Filling?>(null)
     val filling = _filling.asStateFlow()
     private var fillJob: Job? = null
+
+    private val _promptSearchQuery = MutableStateFlow("")
+    val promptSearchQuery = _promptSearchQuery.asStateFlow()
+    fun setPromptSearchQuery(query: String) {
+        _promptSearchQuery.value = query
+        cancelFilling()
+    }
+
+    private val _tagKinds = MutableStateFlow<Map<String, Tag.Kind>>(emptyMap())
+    val tagKinds = _tagKinds.asStateFlow()
+    private var kindResolveJob: Job? = null
 
     var wakaakaUser by app.settings::wakaakaUser
     suspend fun wildcardList(fresh: Boolean) = app.wildcards.list(fresh)
@@ -216,11 +402,983 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.drafts.save(next)
     }
 
-    fun setPrompt(text: String) = edit { it.copy(prompt = text) }
+    fun setPrompt(text: String, recordUndo: Boolean = true) {
+        val prev = _draft.value.prompt
+        if (recordUndo && text != prev) {
+            promptUndoStack.addLast(prev)
+            while (promptUndoStack.size > MAX_UNDO_STEPS) promptUndoStack.removeFirst()
+            promptRedoStack.clear()
+            syncUndoRedoState()
+        }
+        edit { it.copy(prompt = text) }
+        val present = WorkbenchDictionary.parseNormalizedTags(text).toSet()
+        if (present.isEmpty()) drawnExcludeNorms.clear()
+        val last = _lastAddedTagNorm.value
+        if (last != null && last !in present) {
+            _lastAddedTagNorm.value = null
+        }
+        if (_workbenchDict.value != null || _covarianceReady.value) recomputeCovariance()
+        recomputeExpression()
+        resolvePromptTagKinds(text)
+    }
+
+    fun undoPrompt() {
+        if (promptUndoStack.isEmpty()) return
+        val cur = _draft.value.prompt
+        val prev = promptUndoStack.removeLast()
+        promptRedoStack.addLast(cur)
+        syncUndoRedoState()
+        playSound(UiSound.CANCEL)
+        setPrompt(prev, recordUndo = false)
+    }
+
+    fun redoPrompt() {
+        if (promptRedoStack.isEmpty()) return
+        val cur = _draft.value.prompt
+        val next = promptRedoStack.removeLast()
+        promptUndoStack.addLast(cur)
+        syncUndoRedoState()
+        playSound(UiSound.SELECT)
+        setPrompt(next, recordUndo = false)
+    }
+
+    fun clearPromptWithSound() {
+        if (_draft.value.prompt.isEmpty()) return
+        playSound(UiSound.CANCEL)
+        setPrompt("")
+    }
+
+    private fun resolvePromptTagKinds(prompt: String) {
+        val tokens = WorkbenchDictionary.splitPromptTokens(prompt)
+        val known = _tagKinds.value
+        val dict = _workbenchDict.value
+        val unknown = tokens.map { WorkbenchDictionary.canonicalNorm(it.removePrefix("@")) }
+            .filter { it.isNotEmpty() && it !in known && (dict == null || dict.find(it) == null) }
+            .distinct()
+        if (unknown.isEmpty()) return
+        kindResolveJob?.cancel()
+        kindResolveJob = viewModelScope.launch {
+            val found = app.tags.findKinds(unknown)
+            if (found.isNotEmpty()) {
+                val merged = _tagKinds.value + found
+                _tagKinds.value = merged
+                if (found.values.any { it == Tag.Kind.CHARACTER }) {
+                    val cur = _draft.value.prompt
+                    val sorted = _workbenchDict.value?.sortPromptByCategory(cur, merged)
+                    if (sorted != null && sorted != cur) {
+                        edit { it.copy(prompt = sorted) }
+                    }
+                }
+            }
+        }
+    }
     fun setNegativePrompt(text: String) = edit { it.copy(negativePrompt = text) }
+
+    fun setShowCovariance(on: Boolean) {
+        app.settings.showCovarianceRecommendations = on
+        _showCovariance.value = on
+        if (on) ensureWorkbenchLoaded() else {
+            _covarianceEstimates.value = emptyMap()
+            _topRecommendations.value = emptyList()
+        }
+    }
+
+    fun setShowAdvancedTags(on: Boolean) {
+        app.settings.showAdvancedTags = on
+        _showAdvancedTags.value = on
+        if (_covarianceReady.value) recomputeCovariance()
+    }
+
+    fun setTranslateTags(on: Boolean) {
+        app.settings.translateTags = on
+        _translateTags.value = on
+        recomputeExpression()
+    }
+
+    fun setSearchExpandThreshold(threshold: Int) {
+        val clamped = threshold.coerceIn(0, 20)
+        app.settings.searchExpandThreshold = clamped
+        _searchExpandThreshold.value = clamped
+    }
+
+    fun setAutoUncensored(on: Boolean) {
+        app.settings.autoUncensored = on
+        _autoUncensored.value = on
+    }
+
+    fun setAutoExpressionEnabled(on: Boolean) {
+        app.settings.autoExpressionEnabled = on
+        _autoExpressionEnabled.value = on
+        playSound(if (on) UiSound.SELECT else UiSound.CANCEL)
+        _expressionMixerState.value = if (on) {
+            _expressionMixerState.value.copy(
+                moodAutoMode = true,
+                autoMoodChoice = null,
+                autoPairChoice = null,
+                mutedSlots = emptySet(),
+                mutedAutoEffects = emptySet(),
+            )
+        } else {
+            _expressionMixerState.value.copy(autoPairChoice = null)
+        }
+        recomputeExpression()
+    }
+
+    suspend fun loadExprLayerBitmap(pakKey: String, maxSide: Int = 512): Bitmap? =
+        app.exprChibiPak.loadBitmap(pakKey, maxSide = maxSide)
+
+    fun recomputeExpression() {
+        expressionJob?.cancel()
+        val prompt = _draft.value.prompt
+        val autoOn = _autoExpressionEnabled.value
+        val mixer = _expressionMixerState.value
+        val translate = _translateTags.value
+        val defaultBlush = app.settings.autoExpressionDefaultBlush
+        expressionJob = viewModelScope.launch {
+            val engine = _expressionEngine.value ?: app.expressionStore.loadEngine()?.also { _expressionEngine.value = it } ?: return@launch
+            if (_exprManifest.value == null) app.expressionStore.loadManifest()?.let { _exprManifest.value = it }
+            val dict = _workbenchDict.value ?: app.workbench.peek() ?: app.workbench.load()?.also { _workbenchDict.value = it }
+            val cov = app.covariance.peek() ?: app.covariance.load()?.also { _covarianceReady.value = true }
+            val snap = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                engine.computeSnapshot(
+                    prompt = prompt,
+                    mixerState = mixer,
+                    autoExprEnabled = autoOn,
+                    covariance = cov,
+                    dict = dict,
+                    translateTags = translate,
+                    defaultBlush = defaultBlush,
+                )
+            }
+            _expressionSnapshot.value = snap
+        }
+    }
+
+    private fun updatePromptTags(removeNorms: Set<String> = emptySet(), addTags: List<String> = emptyList()) {
+        val dict = _workbenchDict.value
+        val tokens = WorkbenchDictionary.splitPromptTokens(_draft.value.prompt).toMutableList()
+        if (removeNorms.isNotEmpty()) {
+            tokens.removeAll { WorkbenchDictionary.canonicalNorm(it.removePrefix("@")) in removeNorms }
+        }
+        val existing = tokens.mapTo(HashSet()) { WorkbenchDictionary.canonicalNorm(it.removePrefix("@")) }
+        for (tag in addTags) {
+            val nt = WorkbenchDictionary.canonicalNorm(tag)
+            if (nt.isNotEmpty() && existing.add(nt)) {
+                tokens.add(tag)
+            }
+        }
+        val joined = tokens.joinToString(", ")
+        val sorted = dict?.sortPromptByCategory(joined, _tagKinds.value) ?: joined
+        setPrompt(sorted)
+    }
+
+    fun pickTopExpressionMood(tag: String) {
+        val engine = _expressionEngine.value ?: return
+        val n = ExpressionEngine.norm(tag)
+        if (n !in engine.moodSet) return
+        val snap = _expressionSnapshot.value
+        playSound(UiSound.SELECT)
+        if (_autoExpressionEnabled.value && snap?.userMood == null) {
+            _expressionMixerState.value = _expressionMixerState.value.copy(
+                moodAutoMode = true,
+                autoMoodChoice = n,
+                autoPairChoice = null,
+                mutedSlots = _expressionMixerState.value.mutedSlots - "mood",
+            )
+            recomputeExpression()
+        } else {
+            _expressionMixerState.value = _expressionMixerState.value.copy(
+                moodAutoMode = false,
+                autoMoodChoice = null,
+                autoPairChoice = null,
+                mutedSlots = _expressionMixerState.value.mutedSlots - "mood",
+                mutedAutoEffects = emptySet(),
+            )
+            updatePromptTags(removeNorms = engine.moodSet - n, addTags = listOf(n))
+        }
+    }
+
+    fun setExpressionMoodTag(tag: String?) {
+        val engine = _expressionEngine.value ?: return
+        val n = tag?.let(ExpressionEngine::norm)?.takeIf { it.isNotEmpty() }
+        playSound(if (n != null) UiSound.SELECT else UiSound.CANCEL)
+        _expressionMixerState.value = _expressionMixerState.value.copy(
+            moodAutoMode = n == null,
+            autoMoodChoice = null,
+            autoPairChoice = null,
+            mutedSlots = _expressionMixerState.value.mutedSlots - "mood",
+            mutedAutoEffects = emptySet(),
+        )
+        updatePromptTags(
+            removeNorms = if (n != null) engine.moodSet - n else engine.moodSet,
+            addTags = if (n != null) listOf(n) else emptyList(),
+        )
+    }
+
+    fun selectExpressionEye(nextVal: String?) {
+        val engine = _expressionEngine.value ?: return
+        val next = when {
+            nextVal == null -> null
+            nextVal == ExpressionEngine.NORMAL_NONE -> ExpressionEngine.NORMAL_NONE
+            else -> ExpressionEngine.norm(nextVal)
+        }
+        playSound(if (next != null && next != ExpressionEngine.NORMAL_NONE) UiSound.SELECT else UiSound.CANCEL)
+        val remove = HashSet<String>(engine.eyeSet)
+        if (next != null && next != ExpressionEngine.NORMAL_NONE) {
+            remove.remove(next)
+            if (next in ExpressionEngine.CLOSED_EYE_TAGS) remove.addAll(ExpressionEngine.EYE_FX_TAGS)
+        }
+        val nextMuted = if (next == ExpressionEngine.NORMAL_NONE) {
+            _expressionMixerState.value.mutedSlots + "eye"
+        } else {
+            _expressionMixerState.value.mutedSlots - "eye"
+        }
+        _expressionMixerState.value = _expressionMixerState.value.copy(
+            eyeOverride = if (next == ExpressionEngine.NORMAL_NONE) ExpressionEngine.NORMAL_NONE else null,
+            autoPairChoice = null,
+            mutedSlots = nextMuted,
+        )
+        updatePromptTags(
+            removeNorms = remove,
+            addTags = if (next != null && next != ExpressionEngine.NORMAL_NONE) listOf(next) else emptyList(),
+        )
+    }
+
+    fun stepExpressionEye(delta: Int) {
+        val engine = _expressionEngine.value ?: return
+        val snap = _expressionSnapshot.value ?: return
+        val ranked = engine.rankEyes(snap.effMood, snap.userMouth ?: _expressionMixerState.value.mouthOverride, snap.contextTags)
+            .filter { !it.blocked }
+            .map { it.tag }
+        val seq = listOf(ExpressionEngine.NORMAL_NONE) + ranked
+        val cur = snap.userEye ?: _expressionMixerState.value.eyeOverride ?: snap.finalEye ?: ExpressionEngine.NORMAL_NONE
+        val curIdx = seq.indexOf(cur).coerceAtLeast(0)
+        val next = seq[(curIdx + delta + seq.size) % seq.size]
+        selectExpressionEye(next)
+    }
+
+    fun selectExpressionMouth(nextVal: String?) {
+        val engine = _expressionEngine.value ?: return
+        val next = when {
+            nextVal == null -> null
+            nextVal == ExpressionEngine.NORMAL_NONE -> ExpressionEngine.NORMAL_NONE
+            else -> ExpressionEngine.norm(nextVal)
+        }
+        playSound(if (next != null && next != ExpressionEngine.NORMAL_NONE) UiSound.SELECT else UiSound.CANCEL)
+        val remove = HashSet<String>(engine.mouthSet)
+        if (next != null && next != ExpressionEngine.NORMAL_NONE) remove.remove(next)
+        val nextMuted = if (next == ExpressionEngine.NORMAL_NONE) {
+            _expressionMixerState.value.mutedSlots + "mouth"
+        } else {
+            _expressionMixerState.value.mutedSlots - "mouth"
+        }
+        _expressionMixerState.value = _expressionMixerState.value.copy(
+            mouthOverride = if (next == ExpressionEngine.NORMAL_NONE) ExpressionEngine.NORMAL_NONE else null,
+            autoPairChoice = null,
+            mutedSlots = nextMuted,
+        )
+        updatePromptTags(
+            removeNorms = remove,
+            addTags = if (next != null && next != ExpressionEngine.NORMAL_NONE) listOf(next) else emptyList(),
+        )
+    }
+
+    fun stepExpressionMouth(delta: Int) {
+        val engine = _expressionEngine.value ?: return
+        val snap = _expressionSnapshot.value ?: return
+        val ranked = engine.rankMouths(snap.effMood, snap.userEye ?: _expressionMixerState.value.eyeOverride, snap.contextTags)
+            .filter { !it.blocked }
+            .map { it.tag }
+        val seq = listOf(ExpressionEngine.NORMAL_NONE) + ranked
+        val cur = snap.userMouth ?: _expressionMixerState.value.mouthOverride ?: snap.finalMouth ?: ExpressionEngine.NORMAL_NONE
+        val curIdx = seq.indexOf(cur).coerceAtLeast(0)
+        val next = seq[(curIdx + delta + seq.size) % seq.size]
+        selectExpressionMouth(next)
+    }
+
+    fun applyExpressionPair(eye: String, mouth: String) {
+        val engine = _expressionEngine.value ?: return
+        val snap = _expressionSnapshot.value
+        val ne = if (eye == ExpressionEngine.NORMAL_NONE) ExpressionEngine.NORMAL_NONE else ExpressionEngine.norm(eye)
+        val nm = if (mouth == ExpressionEngine.NORMAL_NONE) ExpressionEngine.NORMAL_NONE else ExpressionEngine.norm(mouth)
+        playSound(UiSound.SELECT)
+
+        if (_autoExpressionEnabled.value) {
+            val curChoice = _expressionMixerState.value.autoPairChoice
+            val isSame = curChoice != null && curChoice.first == ne && curChoice.second == nm
+            _expressionMixerState.value = _expressionMixerState.value.copy(
+                eyeOverride = null,
+                mouthOverride = null,
+                browOverride = null,
+                mutedSlots = _expressionMixerState.value.mutedSlots - setOf("eye", "mouth"),
+                autoPairChoice = if (isSame) null else (ne to nm),
+            )
+            val remove = HashSet<String>(engine.eyeSet + engine.mouthSet)
+            if (ne in ExpressionEngine.CLOSED_EYE_TAGS) remove.addAll(ExpressionEngine.EYE_FX_TAGS)
+            updatePromptTags(removeNorms = remove)
+            return
+        }
+
+        val curEye = snap?.userEye ?: _expressionMixerState.value.eyeOverride
+        val curMouth = snap?.userMouth ?: _expressionMixerState.value.mouthOverride
+        val isAlreadySame = (curEye == ne || (ne == ExpressionEngine.NORMAL_NONE && curEye == null)) && curMouth == nm
+        if (isAlreadySame) {
+            val remove = buildSet {
+                if (ne != ExpressionEngine.NORMAL_NONE) add(ne)
+                if (nm != ExpressionEngine.NORMAL_NONE) add(nm)
+            }
+            _expressionMixerState.value = _expressionMixerState.value.copy(eyeOverride = null, mouthOverride = null)
+            updatePromptTags(removeNorms = remove)
+        } else {
+            val remove = HashSet<String>(engine.eyeSet + engine.mouthSet)
+            if (ne in ExpressionEngine.CLOSED_EYE_TAGS) remove.addAll(ExpressionEngine.EYE_FX_TAGS)
+            val adds = ArrayList<String>(3)
+            val targetMood = snap?.userMood ?: snap?.effMood
+            if (targetMood != null && snap?.userMood == null) {
+                remove.addAll(engine.moodSet - targetMood)
+                adds.add(targetMood)
+            }
+            if (ne != ExpressionEngine.NORMAL_NONE) {
+                remove.remove(ne)
+                adds.add(ne)
+            }
+            if (nm != ExpressionEngine.NORMAL_NONE) {
+                remove.remove(nm)
+                adds.add(nm)
+            }
+            _expressionMixerState.value = _expressionMixerState.value.copy(
+                eyeOverride = if (ne == ExpressionEngine.NORMAL_NONE) ExpressionEngine.NORMAL_NONE else null,
+                mouthOverride = if (nm == ExpressionEngine.NORMAL_NONE) ExpressionEngine.NORMAL_NONE else null,
+                browOverride = null,
+            )
+            updatePromptTags(removeNorms = remove, addTags = adds)
+        }
+    }
+
+    fun setExpressionEffectGroup(groupKey: String, nextTag: String?) {
+        val engine = _expressionEngine.value ?: return
+        val next = nextTag?.let(ExpressionEngine::norm)?.takeIf { it.isNotEmpty() }
+        val groupTags = engine.effectGroups[groupKey].orEmpty()
+        playSound(if (next != null) UiSound.SELECT else UiSound.CANCEL)
+        val remove = groupTags.filter { it != next }.toSet()
+        val nextMuted = (_expressionMixerState.value.mutedAutoEffects + remove) - setOfNotNull(next)
+        _expressionMixerState.value = _expressionMixerState.value.copy(mutedAutoEffects = nextMuted)
+        updatePromptTags(removeNorms = remove, addTags = listOfNotNull(next))
+    }
+
+    fun toggleExpressionExtraEffect(tag: String) {
+        val engine = _expressionEngine.value ?: return
+        val n = ExpressionEngine.norm(tag)
+        val selectedNorms = WorkbenchDictionary.parseNormalizedTags(_draft.value.prompt).toSet()
+        val turningOn = n !in selectedNorms
+        playSound(if (turningOn) UiSound.SELECT else UiSound.CANCEL)
+        val remove = HashSet<String>()
+        val nextMuted = _expressionMixerState.value.mutedAutoEffects.toMutableSet()
+        var nextEyeOverride = _expressionMixerState.value.eyeOverride
+        val gKey = engine.effectGroupByTag[n]
+        if (turningOn && gKey != null && gKey in ExpressionEngine.EXCLUSIVE_EFFECT_GROUPS) {
+            for (other in engine.effectGroups[gKey].orEmpty()) {
+                if (other != n) {
+                    remove.add(other)
+                    nextMuted.add(other)
+                }
+            }
+        }
+        if (turningOn && n in ExpressionEngine.EYE_FX_TAGS) {
+            val effEye = _expressionSnapshot.value?.finalEye
+            if (effEye != null && effEye in ExpressionEngine.CLOSED_EYE_TAGS) {
+                remove.addAll(engine.eyeSet)
+                nextEyeOverride = ExpressionEngine.NORMAL_NONE
+            }
+        }
+        if (turningOn) nextMuted.remove(n) else {
+            remove.add(n)
+            nextMuted.add(n)
+        }
+        _expressionMixerState.value = _expressionMixerState.value.copy(
+            eyeOverride = nextEyeOverride,
+            mutedAutoEffects = nextMuted,
+        )
+        updatePromptTags(removeNorms = remove, addTags = if (turningOn) listOf(n) else emptyList())
+    }
+
+    fun dismissAutoExpressionTag(tag: String) {
+        val engine = _expressionEngine.value ?: return
+        val n = ExpressionEngine.norm(tag)
+        if (n.isEmpty()) return
+        playSound(UiSound.CANCEL)
+        val cur = _expressionMixerState.value
+        val next = when {
+            n in engine.moodSet -> cur.copy(mutedSlots = cur.mutedSlots + "mood")
+            n in engine.eyeSet -> cur.copy(mutedSlots = cur.mutedSlots + "eye", eyeOverride = ExpressionEngine.NORMAL_NONE)
+            n in engine.mouthSet -> cur.copy(mutedSlots = cur.mutedSlots + "mouth", mouthOverride = ExpressionEngine.NORMAL_NONE)
+            n in engine.allEffectTags -> {
+                val gKey = engine.effectGroupByTag[n]
+                val extra = if (gKey != null && gKey in ExpressionEngine.EXCLUSIVE_EFFECT_GROUPS) {
+                    engine.effectGroups[gKey].orEmpty().toSet()
+                } else {
+                    setOf(n)
+                }
+                cur.copy(mutedAutoEffects = cur.mutedAutoEffects + extra)
+            }
+            else -> cur.copy(mutedAutoEffects = cur.mutedAutoEffects + n)
+        }
+        _expressionMixerState.value = next
+        recomputeExpression()
+    }
+
+    fun clearExpressionMixer() {
+        val engine = _expressionEngine.value ?: return
+        playSound(UiSound.CANCEL)
+        val remove = HashSet<String>().apply {
+            addAll(engine.moodSet)
+            addAll(engine.eyeSet)
+            addAll(engine.mouthSet)
+            addAll(ExpressionEngine.BROW_TAG_TO_ID.keys)
+            addAll(engine.allEffectTags)
+        }
+        _expressionMixerState.value = ExpressionMixerState()
+        updatePromptTags(removeNorms = remove)
+    }
+
+    fun setOnePassHighRes(on: Boolean) {
+        app.settings.onePassHighRes = on
+        _onePassHighRes.value = on
+    }
+
+    fun setSoundEnabled(on: Boolean) {
+        app.settings.soundEnabled = on
+        _soundEnabled.value = on
+        soundPlayer.enabled = on
+        if (on) soundPlayer.play(UiSound.SELECT)
+    }
+
+    /** 캐릭터 태그 즐겨찾기(★)를 토글한다. */
+    fun toggleFavoriteCharacter(rawName: String) {
+        val norm = WorkbenchDictionary.canonicalNorm(rawName.removePrefix("@"))
+        if (norm.isEmpty()) return
+        val cur = _favoriteCharacters.value
+        val added = norm !in cur
+        val next = if (added) cur + norm else cur - norm
+        app.settings.favoriteCharacters = next
+        _favoriteCharacters.value = next
+        playSound(if (added) UiSound.SELECT else UiSound.CANCEL)
+    }
+
+    suspend fun loadFavoriteCharacterTags(): List<Tag> {
+        val favs = _favoriteCharacters.value
+        if (favs.isEmpty()) return emptyList()
+        val found = app.tags.findTags(favs)
+        val byNorm = found.associateBy { WorkbenchDictionary.canonicalNorm(it.name) }
+        return favs.map { norm ->
+            byNorm[norm] ?: Tag(norm, Tag.Kind.CHARACTER, 0, emptyList())
+        }.sortedByDescending { it.count }
+    }
+
+    /**
+     * 카드 뽑기(◇): 워크벤치의 리프트 확률분포(ChooseWeighted) 방식으로
+     * 현재 프롬프트 기준 추천 배율(combinedLift)에 비례하는 확률 가중 추첨으로 새 태그 1개를 추가한다.
+     * 비어 있는 카테고리(서브그룹)는 2배 가중치를 부여하고, 이미 뽑혔거나 프롬프트에 있는 태그는 제외한다.
+     */
+    fun drawRandomTopRecommendation() {
+        viewModelScope.launch {
+            val dict = _workbenchDict.value ?: app.workbench.load()?.also { _workbenchDict.value = it }
+            val cov = app.covariance.peek() ?: app.covariance.load()?.also { _covarianceReady.value = true }
+            if (cov == null) {
+                playSound(UiSound.WARNING)
+                say("추천 데이터를 불러오는 중입니다")
+                return@launch
+            }
+            val prompt = _draft.value.prompt
+            val rawSeeds = WorkbenchDictionary.parseNormalizedTags(prompt)
+            val presentSet = rawSeeds.toSet()
+            val occupiedGroups = rawSeeds.mapNotNull { dict?.find(it)?.subgroupKey }.toSet()
+            val seeds = if (rawSeeds.isEmpty()) listOf("1girl") else rawSeeds
+            val recs = cov.recommend(
+                promptTags = seeds,
+                dictionary = dict,
+                includeAdvanced = _showAdvancedTags.value,
+                categoryId = null,
+                includeInUse = false,
+                sortBy = RecommendationSort.LIFT,
+                limit = 80,
+            ).filter { est ->
+                val n = WorkbenchDictionary.canonicalNorm(est.tag)
+                n !in presentSet && n !in drawnExcludeNorms && est.combinedLift >= 0.75
+            }
+            if (recs.isEmpty()) {
+                playSound(UiSound.WARNING)
+                say("더 이상 뽑을 새 추천 태그가 없습니다")
+                return@launch
+            }
+            val pool = recs.take(12).map { est ->
+                val meta = dict?.find(est.tag)
+                val emptyBonus = if (meta != null && meta.subgroupKey !in occupiedGroups) 2.0 else 1.0
+                val weight = (est.combinedLift * emptyBonus).coerceAtLeast(0.1)
+                est to weight
+            }
+            val totalWeight = pool.sumOf { it.second }
+            var cursor = Random.nextDouble() * totalWeight
+            var picked = pool.last().first
+            for ((est, w) in pool) {
+                cursor -= w
+                if (cursor <= 0.0) {
+                    picked = est
+                    break
+                }
+            }
+            val pickedNorm = WorkbenchDictionary.canonicalNorm(picked.tag)
+            drawnExcludeNorms.add(pickedNorm)
+            val meta = dict?.find(picked.tag)
+            if (meta != null) {
+                toggleWorkbenchTag(meta)
+            } else {
+                toggleRawPromptTag(picked.tag)
+            }
+        }
+    }
+
+    fun isDependencyEnabled(tag: String): Boolean =
+        WorkbenchDictionary.canonicalNorm(tag) !in _disabledDepParents.value
+
+    /** 워크벤치 방식: 의존+를 눌러 해당 태그의 의존성 자동 추가를 끄거나(회색) 다시 켠다. */
+    fun toggleTagDependencies(item: WorkbenchTag) {
+        if (item.dependencies.isEmpty()) return
+        val key = WorkbenchDictionary.canonicalNorm(item.tag)
+        val currentlyDisabled = key in _disabledDepParents.value
+        val nextDisabled = if (currentlyDisabled) _disabledDepParents.value - key else _disabledDepParents.value + key
+        _disabledDepParents.value = nextDisabled
+        playSound(if (currentlyDisabled) UiSound.SELECT else UiSound.CANCEL)
+        // 혹시 기존 프롬프트에 수동/이전 방식으로 의존 태그가 직접 들어가 있었으면 비활성화 시 함께 정리한다.
+        if (!currentlyDisabled) {
+            val dict = _workbenchDict.value
+            val curPrompt = _draft.value.prompt
+            if (WorkbenchDictionary.hasTag(curPrompt, item)) {
+                val cleaned = WorkbenchDictionary.removeDependenciesInPrompt(curPrompt, item, dict, nextDisabled)
+                if (cleaned != curPrompt) setPrompt(dict?.sortPromptByCategory(cleaned, _tagKinds.value) ?: cleaned)
+            }
+        }
+    }
+
+    suspend fun searchCharacters(query: String, limit: Int = 60): List<Tag> =
+        app.tags.searchCharacters(query, limit)
+
+    fun setKagamiEnabled(on: Boolean) {
+        app.settings.kagamiEnabled = on
+        _kagamiEnabled.value = on
+        if (on) _kagamiInstalled.value = app.kagamiStore.isReady()
+    }
+
+    fun setKagamiThreshold(value: Float) {
+        val clamped = value.coerceIn(KagamiTagger.MIN_THRESHOLD, 0.95f)
+        app.settings.kagamiThreshold = clamped
+        _kagamiThreshold.value = clamped
+    }
+
+    fun setKeepModelResident(on: Boolean) {
+        app.settings.keepModelResident = on
+        _keepModelResident.value = on
+        if (!on) releaseResidentEngineMemory(silent = true)
+    }
+
+    fun setUseNegPip(on: Boolean) {
+        app.settings.useNegPip = on
+        _useNegPip.value = on
+    }
+
+    fun releaseResidentEngineMemory(silent: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val wasActive = app.backend.isResidentActive()
+            app.backend.releaseResidentMemory()
+            if (!silent) {
+                say(if (wasActive) "상주 NPU 모델 메모리를 해제했습니다" else "현재 상주 중인 모델이 없습니다")
+            }
+        }
+    }
+
+    /** Workbench 태그 사전과 공분산 행렬을 메모리에 올리고 현재 프롬프트 기준 점수를 계산한다. */
+    fun ensureWorkbenchLoaded() {
+        viewModelScope.launch {
+            if (_poseMatcher.value == null) app.poseDepth.load()?.let { _poseMatcher.value = it }
+            if (_poseKeypoints.value.isEmpty()) app.poseKeypoints.load().takeIf { it.isNotEmpty() }?.let { _poseKeypoints.value = it }
+            val dict = _workbenchDict.value ?: app.workbench.load()?.also { _workbenchDict.value = it }
+            if (_showCovariance.value && app.covariance.peek() == null) {
+                app.covariance.load()?.let { _covarianceReady.value = true }
+            } else if (app.covariance.peek() != null) {
+                _covarianceReady.value = true
+            }
+            if (dict != null || app.covariance.peek() != null) recomputeCovariance()
+            recomputeExpression()
+            resolvePromptTagKinds(_draft.value.prompt)
+        }
+    }
+
+    fun recomputeCovariance() {
+        covarianceJob?.cancel()
+        if (!_showCovariance.value) {
+            _covarianceEstimates.value = emptyMap()
+            _topRecommendations.value = emptyList()
+            return
+        }
+        val prompt = _draft.value.prompt
+        val includeAdv = _showAdvancedTags.value
+        covarianceJob = viewModelScope.launch {
+            val dict = _workbenchDict.value ?: app.workbench.load()?.also { _workbenchDict.value = it }
+            val cov = app.covariance.peek() ?: app.covariance.load()?.also { _covarianceReady.value = true } ?: return@launch
+            val seeds = WorkbenchDictionary.parseNormalizedTags(prompt)
+            val estMap = cov.estimateMap(seeds, dict)
+            val top = cov.recommend(
+                promptTags = seeds,
+                dictionary = dict,
+                includeAdvanced = includeAdv,
+                categoryId = null,
+                includeInUse = false,
+                sortBy = RecommendationSort.LIFT,
+                limit = 24,
+            )
+            _covarianceEstimates.value = estMap
+            _topRecommendations.value = top
+            recomputeExpression()
+        }
+    }
+
+    fun recommendList(
+        categoryId: String?,
+        sortBy: RecommendationSort,
+        includeInUse: Boolean = false,
+        limit: Int = 60,
+    ): List<CandidateEstimate> {
+        val cov = app.covariance.peek() ?: return emptyList()
+        val dict = _workbenchDict.value
+        val seeds = WorkbenchDictionary.parseNormalizedTags(_draft.value.prompt)
+        return cov.recommend(
+            promptTags = seeds,
+            dictionary = dict,
+            includeAdvanced = _showAdvancedTags.value,
+            categoryId = categoryId,
+            includeInUse = includeInUse,
+            sortBy = sortBy,
+            limit = limit,
+        )
+    }
+
+    /** 단일 태그의 시드별 공분산/φ/리프트 상세 내역을 계산한다. */
+    fun estimateDetail(tag: String): CandidateEstimate? {
+        val cov = app.covariance.peek() ?: return null
+        val seeds = WorkbenchDictionary.parseNormalizedTags(_draft.value.prompt)
+        return cov.estimateForTag(tag, seeds, _workbenchDict.value, withBreakdown = true)
+    }
+
+    /**
+     * 워크벤치 방식: 본 태그만 우측 태그 리스트(draft.prompt)에 추가/제거한다.
+     * 의존 태그는 우측 리스트에 중복 표기하지 않고 `+N` 파란 배지로 표시되며, 생성 시 자동으로 프롬프트에 펼쳐 주입된다.
+     */
+    fun toggleWorkbenchTag(tag: WorkbenchTag, includeDependencies: Boolean = false) {
+        val dict = _workbenchDict.value
+        val wasPresent = WorkbenchDictionary.hasTag(_draft.value.prompt, tag)
+        val toggled = WorkbenchDictionary.toggleTagInPrompt(_draft.value.prompt, tag, includeDependencies, dict)
+        if (!wasPresent) _lastAddedTagNorm.value = WorkbenchDictionary.canonicalNorm(tag.insertText)
+        playSound(if (wasPresent) UiSound.CANCEL else UiSound.SELECT)
+        setPrompt(dict?.sortPromptByCategory(toggled, _tagKinds.value) ?: toggled)
+    }
+
+    fun toggleRawPromptTag(rawTag: String) {
+        val dict = _workbenchDict.value
+        val meta = dict?.find(rawTag)
+        val before = _draft.value.prompt
+        val wasPresent = if (meta != null) WorkbenchDictionary.hasTag(before, meta)
+        else WorkbenchDictionary.canonicalNorm(rawTag) in WorkbenchDictionary.parseNormalizedTags(before)
+        val toggled = if (meta != null) {
+            WorkbenchDictionary.toggleTagInPrompt(before, meta, includeDependencies = false, dictionary = dict)
+        } else {
+            WorkbenchDictionary.toggleRawTagInPrompt(before, rawTag)
+        }
+        if (!wasPresent) {
+            _lastAddedTagNorm.value = WorkbenchDictionary.canonicalNorm((meta?.insertText ?: rawTag).removePrefix("@"))
+        }
+        playSound(if (wasPresent) UiSound.CANCEL else UiSound.SELECT)
+        setPrompt(dict?.sortPromptByCategory(toggled, _tagKinds.value) ?: toggled)
+    }
+
+    /** 의존성 태그 목록을 한 번에 프롬프트에 추가한다. */
+    fun addDependencyTags(deps: List<String>) {
+        if (deps.isEmpty()) return
+        val next = WorkbenchDictionary.addDependenciesInPrompt(_draft.value.prompt, deps)
+        deps.lastOrNull()?.let { _lastAddedTagNorm.value = WorkbenchDictionary.canonicalNorm(it.removePrefix("@")) }
+        playSound(UiSound.SELECT)
+        setPrompt(_workbenchDict.value?.sortPromptByCategory(next, _tagKinds.value) ?: next)
+    }
+
+    /** 검색 자동완성에서 고른 태그를 추가한다. 캐릭터/작가/작품 종류를 즉시 기록하고 캐릭터 태그는 최상단으로 정렬한다. */
+    fun addSearchedTag(tag: Tag) {
+        val norm = WorkbenchDictionary.canonicalNorm(tag.name)
+        if (norm.isNotEmpty()) {
+            _tagKinds.value = _tagKinds.value + (norm to tag.kind)
+        }
+        val dict = _workbenchDict.value
+        val meta = if (tag.kind == Tag.Kind.GENERAL) dict?.find(tag.name) else null
+        var next = _draft.value.prompt
+        var addedNorm: String? = null
+        if (meta != null) {
+            if (!WorkbenchDictionary.hasTag(next, meta)) {
+                next = WorkbenchDictionary.toggleTagInPrompt(next, meta, includeDependencies = false, dictionary = dict)
+                addedNorm = WorkbenchDictionary.canonicalNorm(meta.insertText)
+            }
+        } else {
+            val tokenText = tag.text
+            val existing = WorkbenchDictionary.parseNormalizedTags(next).toSet()
+            if (norm !in existing) {
+                val trimmed = next.trim()
+                next = if (trimmed.isEmpty()) tokenText else "$trimmed, $tokenText"
+                addedNorm = norm
+            }
+        }
+        if (addedNorm != null) {
+            _lastAddedTagNorm.value = addedNorm
+            playSound(UiSound.SELECT)
+        }
+        setPrompt(dict?.sortPromptByCategory(next, _tagKinds.value) ?: next)
+    }
+
+    /** 검색창에서 쉼표·줄바꿈·엔터로 입력한 태그들을 중복 없이 추가하고 카테고리순으로 정렬한다. 와일드카드·가중치·메모(`#`) 원문은 그대로 보존한다. */
+    fun addPromptTags(input: String) {
+        val trimmedInput = input.trim()
+        if (trimmedInput.isEmpty()) return
+        // `# 메모` 줄바꿈 프롬프트나 와일드카드·가중치 문법이 섞인 원문은 훼손 없이 그대로 이어 붙인다.
+        val hasSpecialSyntax = trimmedInput.contains('\n') ||
+            trimmedInput.any { it == '{' || it == '}' || it == '$' || it == '(' || it == ')' || it == '|' || it == '#' }
+        if (hasSpecialSyntax) {
+            val cur = _draft.value.prompt.trim()
+            val joined = if (cur.isEmpty()) trimmedInput else "$cur, $trimmedInput"
+            playSound(UiSound.SELECT)
+            setPrompt(joined)
+            return
+        }
+        val tokens = trimmedInput.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return
+        var next = _draft.value.prompt
+        val dict = _workbenchDict.value
+        var lastAdded: String? = null
+        for (tok in tokens) {
+            val meta = dict?.find(tok)
+            if (meta != null) {
+                if (!WorkbenchDictionary.hasTag(next, meta)) {
+                    next = WorkbenchDictionary.toggleTagInPrompt(next, meta, includeDependencies = false, dictionary = dict)
+                    lastAdded = WorkbenchDictionary.canonicalNorm(meta.insertText)
+                }
+            } else {
+                val existing = WorkbenchDictionary.parseNormalizedTags(next).toSet()
+                val n = WorkbenchDictionary.canonicalNorm(tok.removePrefix("@"))
+                if (n !in existing) {
+                    next = WorkbenchDictionary.toggleRawTagInPrompt(next, tok)
+                    lastAdded = n
+                }
+            }
+        }
+        if (lastAdded != null) {
+            _lastAddedTagNorm.value = lastAdded
+            playSound(UiSound.SELECT)
+        }
+        setPrompt(dict?.sortPromptByCategory(next, _tagKinds.value) ?: next)
+    }
+
+    fun setPersonCount(isGirl: Boolean, count: Int) {
+        val next = WorkbenchDictionary.setPersonCountInPrompt(_draft.value.prompt, isGirl, count)
+        playSound(if (count > 0) UiSound.SELECT else UiSound.CANCEL)
+        setPrompt(next)
+    }
+
+    fun releaseWorkbenchMemory() {
+        covarianceJob?.cancel()
+        app.tagCardsPak.clearCache()
+        app.posePak.clearCache()
+        viewModelScope.launch {
+            app.covariance.release()
+            _covarianceReady.value = false
+        }
+    }
+
+    fun downloadKagami() {
+        if (kagamiTransferJob?.isActive == true) return
+        if (Connection.now(app) == Connection.NONE) {
+            say("인터넷에 연결돼 있지 않습니다. 연결한 뒤 다시 시도하세요.")
+            return
+        }
+        kagamiTransferJob = viewModelScope.launch {
+            app.kagamiStore.download().collect { event ->
+                when (event) {
+                    is ImportEvent.Progress -> _kagamiTransfer.value = KagamiTransferState.Running(event.doneBytes, event.totalBytes, downloading = true)
+                    ImportEvent.Done -> {
+                        _kagamiTransfer.value = KagamiTransferState.Idle
+                        _kagamiInstalled.value = app.kagamiStore.isReady()
+                        say("Kagami-24k 모델을 받았습니다")
+                    }
+                    is ImportEvent.Failed -> _kagamiTransfer.value = KagamiTransferState.Failed(event.message)
+                }
+            }
+        }
+    }
+
+    fun importKagami(folder: Uri) {
+        if (kagamiTransferJob?.isActive == true) return
+        kagamiTransferJob = viewModelScope.launch {
+            app.kagamiStore.import(app, folder).collect { event ->
+                when (event) {
+                    is ImportEvent.Progress -> _kagamiTransfer.value = KagamiTransferState.Running(event.doneBytes, event.totalBytes, downloading = false)
+                    ImportEvent.Done -> {
+                        _kagamiTransfer.value = KagamiTransferState.Idle
+                        _kagamiInstalled.value = app.kagamiStore.isReady()
+                        say("Kagami-24k 모델을 넣었습니다")
+                    }
+                    is ImportEvent.Failed -> _kagamiTransfer.value = KagamiTransferState.Failed(event.message)
+                }
+            }
+        }
+    }
+
+    fun cancelKagamiTransfer() {
+        kagamiTransferJob?.cancel()
+        kagamiTransferJob = null
+        _kagamiTransfer.value = KagamiTransferState.Idle
+        say("Kagami-24k 전송을 멈췄습니다")
+    }
+
+    fun deleteKagami() {
+        if (kagamiTransferJob?.isActive == true || kagamiAnalyzeJob?.isActive == true) {
+            say("작업 중에는 Kagami-24k 모델을 지울 수 없습니다")
+            return
+        }
+        app.kagamiStore.delete()
+        _kagamiInstalled.value = false
+        _kagamiAnalysis.value = KagamiAnalysisState.Idle
+        say("Kagami-24k 모델을 지웠습니다")
+    }
+
+    fun analyzeImageWithKagami(imageUri: Uri) {
+        if (controller.active) {
+            say("그림을 그리는 중에는 이미지 분석을 실행할 수 없습니다")
+            return
+        }
+        kagamiAnalyzeJob?.cancel()
+        _kagamiAnalysis.value = KagamiAnalysisState.Running(imageUri)
+        kagamiAnalyzeJob = viewModelScope.launch {
+            val dict = _workbenchDict.value ?: app.workbench.load()?.also { _workbenchDict.value = it }
+            when (val res = app.kagami.analyze(imageUri, dict)) {
+                is KagamiResult.Success -> _kagamiAnalysis.value = KagamiAnalysisState.Ready(imageUri, res.tags, res.elapsedMs)
+                is KagamiResult.Failure -> _kagamiAnalysis.value = KagamiAnalysisState.Failed(res.message)
+            }
+        }
+    }
+
+    fun clearKagamiAnalysis() {
+        kagamiAnalyzeJob?.cancel()
+        _kagamiAnalysis.value = KagamiAnalysisState.Idle
+    }
+
+    fun applyKagamiTags(tags: List<KagamiScoredTag>, mode: KagamiApplyMode) {
+        if (tags.isEmpty()) {
+            say("적용할 태그가 없습니다")
+            return
+        }
+        val next = KagamiTagger.applyToPrompt(_draft.value.prompt, tags, mode, _workbenchDict.value)
+        setPrompt(next)
+        say("Kagami 태그 ${tags.size}개를 프롬프트에 반영했습니다")
+    }
     fun setPlan(id: String) = edit { it.copy(planId = id) }
     fun setSize(size: Size) = edit { it.copy(size = size) }
     fun setModel(id: String) = edit { it.copy(modelId = id) }
+    fun setSteps(steps: Int) = edit { it.copy(steps = steps.coerceIn(4, 24)) }
+    fun setCfg(cfg: Float) = edit { it.copy(cfg = Draft.snapCfg(cfg)) }
+
+    fun ensurePoseMatcherLoaded() {
+        if (_poseMatcher.value == null) {
+            viewModelScope.launch {
+                app.poseDepth.load()?.let { _poseMatcher.value = it }
+            }
+        }
+        if (_poseKeypoints.value.isEmpty()) {
+            viewModelScope.launch {
+                val loaded = app.poseKeypoints.load()
+                if (loaded.isNotEmpty()) _poseKeypoints.value = loaded
+            }
+        }
+    }
+
+    fun poseAnnotationFor(match: PoseDepthMatch?): PoseKeypointAnnotation? =
+        match?.let { _poseKeypoints.value[it.fullCode] }
+
+    fun matchPoseDepth(prompt: String = _draft.value.prompt): PoseDepthMatch? =
+        _poseMatcher.value?.match(prompt)
+
+    suspend fun loadPoseDepthBitmap(match: PoseDepthMatch): Bitmap? =
+        app.posePak.loadBitmap(match.pakKey, maxSide = 640)
+
+    suspend fun loadTagCardBitmap(tag: String): Bitmap? =
+        app.tagCardsPak.loadTagCard(tag, maxSide = 360)
+
+    fun setPoseHorizontalAngle(code: Int) {
+        val next = PoseDepthMatcher.applyHorizontalAngle(_draft.value.prompt, code)
+        playSound(UiSound.SELECT)
+        setPrompt(_workbenchDict.value?.sortPromptByCategory(next, _tagKinds.value) ?: next)
+    }
+
+    fun setPoseVerticalAngle(code: Int) {
+        val next = PoseDepthMatcher.applyVerticalAngle(_draft.value.prompt, code)
+        playSound(UiSound.SELECT)
+        setPrompt(_workbenchDict.value?.sortPromptByCategory(next, _tagKinds.value) ?: next)
+    }
+
+    fun cyclePoseDepth(delta: Int) {
+        val matcher = _poseMatcher.value ?: return
+        val next = matcher.cyclePose(_draft.value.prompt, delta)
+        playSound(UiSound.SELECT)
+        setPrompt(_workbenchDict.value?.sortPromptByCategory(next, _tagKinds.value) ?: next)
+    }
+
+    fun cyclePoseHorizontalAngle(delta: Int) {
+        val matcher = _poseMatcher.value ?: return
+        val next = matcher.cycleHorizontalAngle(_draft.value.prompt, delta)
+        playSound(UiSound.SELECT)
+        setPrompt(_workbenchDict.value?.sortPromptByCategory(next, _tagKinds.value) ?: next)
+    }
+
+    fun cyclePoseVerticalAngle(delta: Int) {
+        val matcher = _poseMatcher.value ?: return
+        val next = matcher.cycleVerticalAngle(_draft.value.prompt, delta)
+        playSound(UiSound.SELECT)
+        setPrompt(_workbenchDict.value?.sortPromptByCategory(next, _tagKinds.value) ?: next)
+    }
+
+    fun resetDefaultNegativePrompt() {
+        setNegativePrompt(Draft.DEFAULT_NEGATIVE_PROMPT)
+    }
+
+    fun sortPromptByCategory() {
+        val dict = _workbenchDict.value ?: return
+        setPrompt(dict.sortPromptByCategory(_draft.value.prompt, _tagKinds.value))
+    }
+
+    /** 사용자가 NPU용으로 변환한 커스텀 체크포인트 폴더(예: WAI-ANIMA)를 가져온다. */
+    fun importCustomModel(id: String, folder: Uri) {
+        if (customModelJob?.isActive == true) return
+        customModelJob = viewModelScope.launch {
+            app.backend.importCustomModel(id, folder).collect { event ->
+                when (event) {
+                    is ImportEvent.Progress -> _customModelImport.value = KagamiTransferState.Running(event.doneBytes, event.totalBytes, downloading = false)
+                    ImportEvent.Done -> {
+                        _customModelImport.value = KagamiTransferState.Idle
+                        say("커스텀 모델($id)을 추가했습니다")
+                        refreshCapabilities()
+                        setModel(id)
+                    }
+                    is ImportEvent.Failed -> {
+                        _customModelImport.value = KagamiTransferState.Failed(event.message)
+                        say(event.message)
+                    }
+                }
+            }
+        }
+    }
     fun setRefMode(slot: Int, id: String) = edit { d ->
         d.copy(references = d.references.mapIndexed { i, r -> if (i == slot) r.copy(mode = id) else r })
     }
@@ -233,6 +1391,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun fixSeed(seed: Long) {
         edit { it.copy(seedFixed = true, seedText = seed.toString()) }
         say("시드를 $seed(으)로 고정했습니다")
+    }
+
+    /** 이미 같은 시드로 고정되어 있으면 해제하고, 아니면 해당 시드로 고정한다. */
+    fun toggleFixSeed(seed: Long) {
+        val cur = _draft.value
+        if (cur.seedFixed && cur.seedText == seed.toString()) {
+            edit { it.copy(seedFixed = false) }
+            playSound(UiSound.CANCEL)
+            say("시드 고정을 풀었습니다")
+        } else {
+            playSound(UiSound.SELECT)
+            fixSeed(seed)
+        }
+    }
+
+    /** 메인 하단 시드 영역 탭 시 고정(빨강) ↔ 랜덤(해제) 토글. */
+    fun toggleSeedFooter(latestSeed: Long?) {
+        val cur = _draft.value
+        if (cur.seedFixed) {
+            edit { it.copy(seedFixed = false) }
+            playSound(UiSound.CANCEL)
+        } else {
+            val target = latestSeed ?: cur.seedText.toLongOrNull() ?: randomSeed()
+            edit { it.copy(seedFixed = true, seedText = target.toString()) }
+            playSound(UiSound.SELECT)
+        }
     }
 
     /** [slot]번째(0부터) 그림을 바꾼다(따라 할 것은 그대로). 빈칸이면 맨 뒤에 넣는다. */
@@ -296,6 +1480,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setLoraStrength(file: Uri, strength: Float) = editLora(file) { it.copy(strength = strength) }
+    fun setLoraTriggerWords(file: Uri, words: String) = editLora(file) { it.copy(triggerWords = words) }
     fun removeLora(file: Uri) = edit { d -> d.copy(loras = d.loras.filterNot { it.file == file }) }
 
     private fun editLora(file: Uri, change: (LoraItem) -> LoraItem) =
@@ -346,10 +1531,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         importer.acknowledge()
         suggestions.release() // 그리는 동안에는 메모리가 빠듯하다
+        releaseWorkbenchMemory()
         val dropped = seeds.size - jobs.size
         val notes = listOfNotNull("대기열에 ${jobs.size}장을 넣었습니다".takeIf { controller.active }, "빈 글이 나온 ${dropped}장은 뺐습니다".takeIf { dropped > 0 })
         if (notes.isNotEmpty()) say(notes.joinToString(". "))
         setAdding(false)
+        playSound(UiSound.ACTION)
         controller.start(jobs)
     }
 
@@ -373,8 +1560,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val plan = caps.plans.first { it.id == d.planId }
         val model = caps.chosen(d)
         val loras = if (caps.loraRankLimit > 0) d.loras.filter { it.enabled } else emptyList()
+        val dict = _workbenchDict.value ?: app.workbench.peek()
+        // 1) 활성 태그의 의존성 태그 자동 펼치기 (비활성화된 부모 제외)
+        val withDeps = WorkbenchDictionary.expandEnabledDependencies(d.prompt.trim(), dict, _disabledDepParents.value)
+        // 2) 자동 표정 ON이면 부족한 표정 태그(분위기/눈/입/효과 + 강제 의존성) 자동 보완
+        val exprEngine = _expressionEngine.value ?: app.expressionStore.peekEngine()
+        val exprSnap = if (_autoExpressionEnabled.value && exprEngine != null) {
+            exprEngine.computeSnapshot(
+                prompt = withDeps,
+                mixerState = _expressionMixerState.value,
+                autoExprEnabled = true,
+                covariance = app.covariance.peek(),
+                dict = dict,
+                translateTags = _translateTags.value,
+                defaultBlush = app.settings.autoExpressionDefaultBlush,
+            )
+        } else {
+            _expressionSnapshot.value
+        }
+        val withExpression = ExpressionEngine.applyAutoExpressionToPrompt(withDeps, exprSnap, _autoExpressionEnabled.value)
+        // 3) 특정 성기 태그 시 uncensored 자동 포함
+        val withUncensored = WorkbenchDictionary.applyAutoUncensored(withExpression, dict, _autoUncensored.value)
+        // 4) 켜진 LoRA의 트리거 워드를 프롬프트 맨 상단에 자동 주입 (본 태그 목록에는 미노출)
+        val effectivePrompt = WorkbenchDictionary.prependLoraTriggers(
+            withUncensored,
+            loras.map { it.triggerWords }.filter { it.isNotBlank() },
+        )
         val request = GenRequest(
-            prompt = d.prompt.trim(),
+            prompt = effectivePrompt,
             seed = seed,
             size = d.size!!,
             planId = plan.id,
@@ -383,19 +1596,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             negativePrompt = d.negativePrompt.trim(),
             twoCharacters = usesTwo(d, caps),
             modelId = model.id,
+            steps = d.steps,
+            cfg = d.cfg,
+            useNegPip = _useNegPip.value,
+            onePass = _onePassHighRes.value,
         )
         return GenJob(request, plan, modesOf(d, caps), loras.map { UsedLora(it.name, it.strength) }, seconds = 0, model.label)
     }
 
-    fun cancel() = controller.cancel()
-    fun skip() = controller.skip()
-    fun removeBatch(id: Int) = controller.remove(id)
+    fun cancel() {
+        playSound(UiSound.CANCEL)
+        controller.cancel()
+    }
+    fun skip() {
+        playSound(UiSound.CANCEL)
+        controller.skip()
+    }
+    fun removeBatch(id: Int) {
+        playSound(UiSound.CANCEL)
+        controller.remove(id)
+    }
     fun resumeQueue() {
+        playSound(UiSound.ACTION)
         importer.acknowledge()
         suggestions.release()
         controller.resume()
     }
     fun clearQueue() {
+        playSound(UiSound.CANCEL)
         controller.clearWaiting()
         viewModelScope.launch { dropOldReferences() }
     }
@@ -430,17 +1658,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else -> "${saved}장을 갤러리의 ${ImageExporter.ALBUM} 앨범에 저장했습니다"
                 },
             )
+            playSound(if (saved > 0) UiSound.ACTION else UiSound.WARNING)
         }
     }
 
-    /** 그리는 중에는 null. 공유 창이 앱을 가리면 시스템이 앱을 종료할 수 있다. */
-    fun shareIntent(entry: HistoryEntry): Intent? {
-        if (!controller.active) return app.exporter.shareIntent(entry)
-        say("그리는 중에는 공유할 수 없습니다. 다 그린 뒤에 공유하세요.")
-        return null
+    fun toggleHistoryFavorite(entry: HistoryEntry) {
+        val next = !entry.favorite
+        playSound(if (next) UiSound.SELECT else UiSound.CANCEL)
+        viewModelScope.launch {
+            app.history.setFavorite(entry.id, next)
+        }
     }
 
-    /** 출처를 브라우저로 연다. 공유와 같은 이유로 그리는 중에는 null */
+    fun setHistoryCategory(entries: List<HistoryEntry>, category: String) {
+        val clean = category.trim()
+        if (clean.isNotEmpty() && clean !in _historyCategories.value) {
+            val nextCats = (app.settings.historyCategories + clean).sorted()
+            app.settings.historyCategories = nextCats.toSet()
+            _historyCategories.value = nextCats
+        }
+        playSound(if (clean.isNotEmpty()) UiSound.SELECT else UiSound.CANCEL)
+        viewModelScope.launch {
+            app.history.setCategory(entries.map { it.id }, clean)
+            say(if (clean.isEmpty()) "분류를 해제했습니다" else "'$clean' 분류로 지정했습니다")
+        }
+    }
+
+    fun addHistoryCategory(rawName: String): Boolean {
+        val clean = rawName.trim().take(24)
+        if (clean.isEmpty()) return false
+        val next = (app.settings.historyCategories + clean).sorted()
+        app.settings.historyCategories = next.toSet()
+        _historyCategories.value = next
+        playSound(UiSound.SELECT)
+        return true
+    }
+
+    fun deleteHistoryCategory(category: String) {
+        val clean = category.trim()
+        if (clean.isEmpty()) return
+        val next = (app.settings.historyCategories - clean).sorted()
+        app.settings.historyCategories = next.toSet()
+        _historyCategories.value = next
+        playSound(UiSound.CANCEL)
+        viewModelScope.launch {
+            app.history.clearCategory(clean)
+            say("'$clean' 분류를 삭제했습니다")
+        }
+    }
+
+    /** 출처를 브라우저로 연다. 그리는 중에는 null */
     fun linkIntent(url: String): Intent? {
         if (!controller.active) return Intent(Intent.ACTION_VIEW, Uri.parse(url))
         say("그리는 중에는 링크를 열 수 없습니다. 다 그린 뒤에 여세요.")
@@ -453,6 +1720,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun thumbFile(entry: HistoryEntry) = app.history.thumbFile(entry.id)
 
     fun delete(entries: List<HistoryEntry>) {
+        playSound(UiSound.CANCEL)
         viewModelScope.launch {
             entries.forEach { app.history.delete(it.id) }
             say(if (entries.size == 1) "삭제했습니다" else "${entries.size}장을 삭제했습니다")
@@ -477,6 +1745,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 planId = entry.info.planId.takeIf { id -> plans.any { it.id == id } } ?: d.planId,
                 size = size ?: d.size,
                 modelId = model?.id ?: d.modelId, // 아직 없는 판이어도 고른다. 다른 판으로 그리면 다른 그림이 나온다
+                steps = entry.info.steps,
+                cfg = entry.info.cfg,
             )
         }
         val again = listOfNotNull("참조 그림".takeIf { entry.info.refModes.isNotEmpty() }, "LoRA".takeIf { entry.info.loras.isNotEmpty() })
@@ -504,6 +1774,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         const val LEAVE_WARNING = "지금 나가면 그림이 중단될 수 있습니다. 나가려면 한 번 더 누르세요."
+        private const val MAX_UNDO_STEPS = 60
         private const val SEED_DIGITS = 18 // Long 범위 안
         private fun randomSeed() = Random.nextLong(MAX_SEED + 1)
 

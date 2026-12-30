@@ -2,11 +2,9 @@ package app.anima.phone.data
 
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
-import androidx.core.content.FileProvider
 import java.io.IOException
 import java.time.Instant
 import java.time.ZoneId
@@ -36,19 +34,6 @@ class ImageExporter(private val context: Context, private val history: HistorySt
             throw e
         }
         uri
-    }
-
-    fun shareIntent(entry: HistoryEntry): Intent {
-        val uri = FileProvider.getUriForFile(
-            context, "${context.packageName}.files", history.imageFile(entry.id), fileName(entry),
-        )
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = "image/png"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            clipData = android.content.ClipData.newRawUri(null, uri) // 공유 창의 미리보기에도 읽기 권한이 간다
-        }
-        return Intent.createChooser(send, null)
     }
 
     private fun fileName(entry: HistoryEntry): String {

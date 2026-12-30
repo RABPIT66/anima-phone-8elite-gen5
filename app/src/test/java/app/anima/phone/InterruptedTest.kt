@@ -104,8 +104,9 @@ class InterruptedTest {
         val app = compose.activity.application as TestApplication
         compose.onNode(hasText("그림을 다 만들지 못했습니다")).assertExists()
         compose.onNode(hasText("그리는 중에 앱이 종료됐습니다", substring = true)).assertExists()
-        compose.onNodeWithTag("prompt").performScrollTo().assertTextContains("a cat")
-        compose.onNodeWithTag("negative").performScrollTo().assertTextContains("lowres")
+        assertEquals("a cat", app.drafts.load().prompt)
+        assertEquals("lowres", app.drafts.load().negativePrompt)
+        compose.onNodeWithTag("promptChip:a cat").assertExists()
         screenshot(compose.activity, "24_interrupted")
         assertEquals(GenState.Interrupted, app.controller.state.value)
         compose.onNodeWithTag("generate").assertIsEnabled().assertTextContains("다시 생성", substring = true).performClick()

@@ -227,6 +227,8 @@ class GenerationController(
             modelId = job.request.modelId,
             modelLabel = job.modelLabel,
             source = job.source,
+            steps = job.request.steps,
+            cfg = job.request.cfg,
         )
         return try {
             GenState.Done(history.add(done.image, info))

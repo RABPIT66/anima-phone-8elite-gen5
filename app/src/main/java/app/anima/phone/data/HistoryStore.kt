@@ -43,13 +43,23 @@ data class ResultInfo(
     val modelLabel: String = OLD_MODEL_LABEL,
     /** 적은 글과 그림에 쓴 글이 같으면 null */
     val source: PromptSource? = null,
+    val steps: Int = 8,
+    val cfg: Float = 1.0f,
 )
 
 /** 판을 고를 수 있기 전의 결과는 모두 이 판이다 */
 private const val OLD_MODEL = "turbo-v0.2"
 private const val OLD_MODEL_LABEL = "터보 0.2"
 
-data class HistoryEntry(val id: String, val createdAt: Long, val width: Int, val height: Int, val info: ResultInfo)
+data class HistoryEntry(
+    val id: String,
+    val createdAt: Long,
+    val width: Int,
+    val height: Int,
+    val info: ResultInfo,
+    val favorite: Boolean = false,
+    val category: String = "",
+)
 
 /** 결과 한 장 = 원본 png + 섬네일 jpg + 설정 json. 메모리에는 설정만 두고 그림은 볼 때 파일에서 읽는다. */
 class HistoryStore(private val dir: File) {
@@ -101,6 +111,38 @@ class HistoryStore(private val dir: File) {
         _entries.update { list -> list.filterNot { it.id == id } }
     }
 
+    suspend fun setFavorite(id: String, favorite: Boolean) = withContext(Dispatchers.IO) {
+        val current = _entries.value.find { it.id == id } ?: return@withContext
+        if (current.favorite == favorite) return@withContext
+        val updated = current.copy(favorite = favorite)
+        runCatching { metaFile(id).writeText(encode(updated).toString()) }
+        _entries.update { list -> list.map { if (it.id == id) updated else it } }
+    }
+
+    suspend fun setCategory(ids: Collection<String>, category: String) = withContext(Dispatchers.IO) {
+        val idSet = ids.toSet()
+        if (idSet.isEmpty()) return@withContext
+        val clean = category.trim()
+        val updatedMap = HashMap<String, HistoryEntry>(idSet.size)
+        for (entry in _entries.value) {
+            if (entry.id in idSet && entry.category != clean) {
+                val updated = entry.copy(category = clean)
+                runCatching { metaFile(entry.id).writeText(encode(updated).toString()) }
+                updatedMap[entry.id] = updated
+            }
+        }
+        if (updatedMap.isNotEmpty()) {
+            _entries.update { list -> list.map { updatedMap[it.id] ?: it } }
+        }
+    }
+
+    suspend fun clearCategory(category: String) = withContext(Dispatchers.IO) {
+        val clean = category.trim()
+        if (clean.isEmpty()) return@withContext
+        val affected = _entries.value.filter { it.category == clean }.map { it.id }
+        if (affected.isNotEmpty()) setCategory(affected, "")
+    }
+
     private fun deleteFiles(id: String) {
         metaFile(id).delete()
         imageFile(id).delete()
@@ -116,9 +158,12 @@ class HistoryStore(private val dir: File) {
         .put("prompt", e.info.prompt).put("negativePrompt", e.info.negativePrompt).put("seed", e.info.seed).put("promptCut", e.info.promptCut)
         .put("planId", e.info.planId).put("planLabel", e.info.planLabel)
         .put("modelId", e.info.modelId).put("modelLabel", e.info.modelLabel)
+        .put("steps", e.info.steps).put("cfg", e.info.cfg.toDouble())
         .put("refModes", JSONArray(e.info.refModes)).put("twoCharacters", e.info.twoCharacters)
         .put("loras", JSONArray(e.info.loras.map { JSONObject().put("name", it.name).put("strength", it.strength.toDouble()) }))
         .put("timings", JSONObject(e.info.timings.mapKeys { it.key.name }))
+        .put("favorite", e.favorite)
+        .put("category", e.category)
         .putOpt("source", e.info.source?.let {
             JSONObject().put("prompt", it.prompt).put("negativePrompt", it.negativePrompt).put("wildcards", JSONObject(it.wildcards))
         })
@@ -147,11 +192,15 @@ class HistoryStore(private val dir: File) {
                 twoCharacters = o.optBoolean("twoCharacters") || oldMode == OLD_TWO,
                 modelId = o.optString("modelId", OLD_MODEL),
                 modelLabel = o.optString("modelLabel", OLD_MODEL_LABEL),
+                steps = o.optInt("steps", 8),
+                cfg = o.optDouble("cfg", 1.0).toFloat(),
                 source = o.optJSONObject("source")?.let { s ->
                     val ids = s.getJSONObject("wildcards")
                     PromptSource(s.getString("prompt"), s.getString("negativePrompt"), ids.keys().asSequence().associateWith { ids.getString(it) })
                 },
             ),
+            favorite = o.optBoolean("favorite", false),
+            category = o.optString("category", ""),
         )
     }
 

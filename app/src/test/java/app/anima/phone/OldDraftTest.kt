@@ -48,11 +48,19 @@ class OldDraftTest {
         do {
             advance(100); compose.waitForIdle()
             assertTrue(System.nanoTime() < deadline)
+        } while (compose.onAllNodes(androidx.compose.ui.test.hasTestTag("openTagDrawer")).fetchSemanticsNodes().isEmpty())
+        compose.onNodeWithTag("openTagDrawer").performClick()
+        advance(300); compose.waitForIdle()
+        compose.onNodeWithTag("drawerTab:REFERENCES").performScrollTo().performClick()
+        do {
+            advance(100); compose.waitForIdle()
+            assertTrue(System.nanoTime() < deadline)
         } while (compose.onAllNodes(hasContentDescription("고른 참조 그림 2")).fetchSemanticsNodes().isEmpty())
         compose.onNodeWithTag("two").performScrollTo().assertIsOn()
-        compose.onNodeWithText("LoRA 파일 추가").performScrollTo()
         advance(500); compose.waitForIdle()
         screenshot(compose.activity, shot)
+        compose.onNodeWithTag("closeTagDrawer").performClick()
+        advance(300); compose.waitForIdle()
         compose.onNodeWithTag("generate").assertIsEnabled().performClick()
         advance(300); compose.waitForIdle()
         val request = ((compose.activity.application as TestApplication).controller.state.value as GenState.Running).job.request

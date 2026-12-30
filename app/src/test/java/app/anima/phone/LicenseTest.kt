@@ -9,6 +9,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
@@ -64,7 +65,10 @@ class LicenseAssetTest {
 /** 라이선스 화면 */
 class LicenseScreenTest : AppTest() {
     private fun openLicenses() {
-        compose.onNodeWithTag("openLicenses").performClick()
+        openDrawer()
+        compose.onNodeWithTag("settingsTab:sys").performClick()
+        settle()
+        compose.onNodeWithTag("openLicenses").performScrollTo().performClick()
         waitFor("라이선스 화면") { showsTag("notice") }
     }
 

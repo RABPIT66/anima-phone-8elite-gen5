@@ -52,9 +52,10 @@ class HistoryBrowseTest : AppTest() {
         return Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888).also { view.draw(Canvas(it)) }
     }
     private fun scrollTo(index: Int) { compose.onNode(hasScrollToIndexAction()).performScrollToIndex(index); settle() }
-    private fun top(number: Int) = compose.onNodeWithText("그림 $number.").fetchSemanticsNode().positionInRoot.y
+    private fun itemMatcher(number: Int) = hasTestTag("thumb") and (hasText("+$number", substring = true) or hasText("+그림 $number.", substring = true) or hasText("그림 $number."))
+    private fun top(number: Int) = compose.onNode(hasTestTag("thumb") and hasText("그림 $number.", substring = true) and (hasText("+그림 $number.", substring = true) or hasText("그림 $number."))).fetchSemanticsNode().positionInRoot.y
     private fun open(number: Int) {
-        compose.onNodeWithText("그림 $number.").performClick()
+        compose.onNode(hasTestTag("thumb") and (hasText("+그림 $number.", substring = true) or hasText("그림 $number."))).performClick()
         settle()
         waitForPicture(number)
     }
@@ -98,7 +99,7 @@ class HistoryBrowseTest : AppTest() {
         screenshot(activity, "72_history_swiped")
         back()
         waitFor("목록") { showsTag("thumb") }
-        compose.onNodeWithText("그림 9.").assertIsDisplayed()
+        compose.onNode(hasTestTag("thumb") and (hasText("+그림 9.", substring = true) or hasText("그림 9."))).assertIsDisplayed()
     }
 
     @Test fun `넘긴 뒤의 삭제와 다시 쓰기는 보이는 그림에 한다`() {

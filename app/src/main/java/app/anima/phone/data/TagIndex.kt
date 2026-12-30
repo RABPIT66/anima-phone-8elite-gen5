@@ -24,9 +24,9 @@ data class Tag(val name: String, val kind: Kind, val count: Int, val keywords: L
  * 줄마다 객체를 만들면 그림 만들 메모리를 수십 MB 차지하므로, 파일 그대로(약 10MB) 두고 훑는다.
  */
 class TagIndex(private val data: ByteArray) {
-    /** 영어는 태그의 앞부분, 한글은 별명으로 찾는다. 똑같은 것, 앞부분이 맞는 것, 들어 있는 것 순이고 그 안에서는 많이 쓰인 순이다. 맨 앞이 @면 작가만 찾는다. */
-    fun search(query: String, limit: Int = LIMIT, check: () -> Unit = {}): List<Tag> {
-        val artist = query.trimStart().startsWith("@")
+    /** 영어는 태그의 앞부분, 한글은 별명으로 찾는다. 작가(kind=1)는 제외하고 캐릭터·일반 태그를 구분해 돌려준다. */
+    fun search(query: String, limit: Int = LIMIT, kindFilter: Tag.Kind? = null, check: () -> Unit = {}): List<Tag> {
+        if (query.trimStart().startsWith("@") && kindFilter != Tag.Kind.ARTIST) return emptyList()
         val q = query.trim().removePrefix("@").replace("\\", "").replace('_', ' ').lowercase().trim()
         val hangul = q.any { it in '가'..'힣' }
         if (q.isEmpty() || hangul && q.length < 2) return emptyList()
@@ -43,7 +43,16 @@ class TagIndex(private val data: ByteArray) {
             if (row++ % 4096 == 0) check()
             val tab = next(TAB, from)
             val end = next(NEWLINE, tab)
-            if (!artist || data[tab + 1] == ARTIST_CODE) {
+            val code = data[tab + 1]
+            val skipArtist = code == ARTIST_CODE && kindFilter != Tag.Kind.ARTIST
+            val kindOk = !skipArtist && when (kindFilter) {
+                null -> true
+                Tag.Kind.CHARACTER -> code == CHARACTER_CODE
+                Tag.Kind.GENERAL -> code != CHARACTER_CODE && code != ARTIST_CODE
+                Tag.Kind.ARTIST -> code == ARTIST_CODE
+                else -> true
+            }
+            if (kindOk) {
                 if (!hangul) {
                     if (startsWith(key, from, tab)) (if (tab - from == key.size) same else first).put(from, end)
                 } else {
@@ -63,6 +72,70 @@ class TagIndex(private val data: ByteArray) {
             from = end + 1
         }
         return (same + first + second).take(limit)
+    }
+
+    /** 인기 캐릭터 태그 목록을 상위 [limit]개 반환한다 (검색어가 비어 있을 때 캐릭터 탭 표시용). */
+    fun topByKind(kind: Tag.Kind, limit: Int = 60, check: () -> Unit = {}): List<Tag> {
+        val target = when (kind) {
+            Tag.Kind.CHARACTER -> CHARACTER_CODE
+            Tag.Kind.ARTIST -> ARTIST_CODE
+            else -> '0'.code.toByte()
+        }
+        val out = ArrayList<Tag>(limit)
+        var from = 0
+        var row = 0
+        while (from < data.size && out.size < limit) {
+            if (row++ % 4096 == 0) check()
+            val tab = next(TAB, from)
+            val end = next(NEWLINE, tab)
+            if (data[tab + 1] == target) out.add(read(from, end))
+            from = end + 1
+        }
+        return out
+    }
+
+    /** 주어진 정규화 태그 이름들에 해당하는 전체 Tag 항목들을 조회한다 (즐겨찾기 캐릭터 표시용). */
+    fun findTags(normalizedNames: Set<String>, check: () -> Unit = {}): List<Tag> {
+        if (normalizedNames.isEmpty()) return emptyList()
+        val remaining = normalizedNames.map(WorkbenchDictionary::canonicalNorm).toMutableSet()
+        val found = ArrayList<Tag>(remaining.size)
+        var from = 0
+        var row = 0
+        while (from < data.size && remaining.isNotEmpty()) {
+            if (row++ % 8192 == 0) check()
+            val tab = next(TAB, from)
+            val end = next(NEWLINE, tab)
+            val name = WorkbenchDictionary.canonicalNorm(String(data, from, tab - from, Charsets.UTF_8))
+            if (name in remaining) {
+                found.add(read(from, end))
+                remaining.remove(name)
+            }
+            from = end + 1
+        }
+        return found
+    }
+
+    /** 주어진 정규화 태그 이름들(소문자, 밑줄→공백, 역슬래시 제거)의 Danbooru 종류(캐릭터·작가·작품 등)를 한 번의 스캔으로 조회한다. */
+    fun findKinds(normalizedNames: Set<String>, check: () -> Unit = {}): Map<String, Tag.Kind> {
+        if (normalizedNames.isEmpty()) return emptyMap()
+        val remaining = normalizedNames.toMutableSet()
+        val found = HashMap<String, Tag.Kind>(normalizedNames.size)
+        var from = 0
+        var row = 0
+        while (from < data.size && remaining.isNotEmpty()) {
+            if (row++ % 8192 == 0) check()
+            val tab = next(TAB, from)
+            val end = next(NEWLINE, tab)
+            val name = String(data, from, tab - from, Charsets.UTF_8).lowercase()
+            if (name in remaining) {
+                val kindTab = next(TAB, tab + 1)
+                val kindCode = String(data, tab + 1, kindTab - tab - 1, Charsets.UTF_8)
+                found[name] = KINDS[kindCode] ?: Tag.Kind.GENERAL
+                remaining.remove(name)
+            }
+            from = end + 1
+        }
+        return found
     }
 
     private fun next(byte: Byte, from: Int): Int {
@@ -93,6 +166,7 @@ class TagIndex(private val data: ByteArray) {
         const val SPACE = ' '.code.toByte()
         const val COMMA = ','.code.toByte()
         const val ARTIST_CODE = '1'.code.toByte()
+        const val CHARACTER_CODE = '4'.code.toByte()
         val KINDS = mapOf("1" to Tag.Kind.ARTIST, "3" to Tag.Kind.WORK, "4" to Tag.Kind.CHARACTER, "5" to Tag.Kind.META)
     }
 }
@@ -103,14 +177,56 @@ class TagStore(private val assets: AssetManager) {
     private var index: TagIndex? = null
 
     /** 자료를 읽지 못하면 후보가 없는 것으로 한다. 글쓰기를 막지 않는다. */
-    suspend fun search(query: String): List<Tag> = withContext(Dispatchers.Default) {
+    suspend fun search(query: String, kindFilter: Tag.Kind? = null): List<Tag> = withContext(Dispatchers.Default) {
         try {
             val found = lock.withLock { index ?: TagIndex(assets.open("tags.tsv").use { it.readBytes() }).also { index = it } }
-            found.search(query) { ensureActive() }
+            found.search(query, kindFilter = kindFilter) { ensureActive() }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    /** 캐릭터 전용 목록/검색: 검색어가 비어 있으면 인기 캐릭터 상위 목록을 돌려준다. */
+    suspend fun searchCharacters(query: String, limit: Int = 60): List<Tag> = withContext(Dispatchers.Default) {
+        try {
+            val found = lock.withLock { index ?: TagIndex(assets.open("tags.tsv").use { it.readBytes() }).also { index = it } }
+            if (query.isBlank()) found.topByKind(Tag.Kind.CHARACTER, limit) { ensureActive() }
+            else found.search(query, limit = limit, kindFilter = Tag.Kind.CHARACTER) { ensureActive() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /** 즐겨찾기한 캐릭터 이름 목록에 대한 Tag 정보를 조회한다. */
+    suspend fun findTags(normalizedNames: Set<String>): List<Tag> = withContext(Dispatchers.Default) {
+        if (normalizedNames.isEmpty()) return@withContext emptyList()
+        try {
+            val found = lock.withLock { index ?: TagIndex(assets.open("tags.tsv").use { it.readBytes() }).also { index = it } }
+            found.findTags(normalizedNames) { ensureActive() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /** 프롬프트에 포함된 태그들의 Danbooru 종류(캐릭터·작가·작품 등)를 조회한다. */
+    suspend fun findKinds(rawTags: Collection<String>): Map<String, Tag.Kind> = withContext(Dispatchers.Default) {
+        val norms = rawTags.map {
+            WorkbenchDictionary.canonicalNorm(it.removePrefix("@"))
+        }.filter { it.isNotEmpty() }.toSet()
+        if (norms.isEmpty()) return@withContext emptyMap()
+        try {
+            val found = lock.withLock { index ?: TagIndex(assets.open("tags.tsv").use { it.readBytes() }).also { index = it } }
+            found.findKinds(norms) { ensureActive() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyMap()
         }
     }
 

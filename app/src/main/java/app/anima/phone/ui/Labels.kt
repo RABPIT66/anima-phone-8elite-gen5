@@ -31,7 +31,7 @@ val ErrorCode.advice
     get() = when (this) {
         ErrorCode.LOW_MEMORY -> "다른 앱을 닫고 다시 시도하세요. 프롬프트와 설정은 그대로 있습니다."
         ErrorCode.MODEL_MISSING -> "모델 폴더를 골라 앱에 넣으세요."
-        ErrorCode.UNSUPPORTED_DEVICE -> "지금은 스냅드래곤 8 Gen 2가 든 기기에서만 됩니다."
+        ErrorCode.UNSUPPORTED_DEVICE -> "지금은 스냅드래곤 8 Elite Gen 5(SM8850, Galaxy S26 Ultra)가 든 기기에서만 됩니다."
         ErrorCode.BAD_IMAGE -> "다른 그림을 고르거나 참조 그림을 지우세요."
         ErrorCode.LORA_UNSUPPORTED -> "LoRA를 끄거나 다른 파일로 바꾸세요."
         ErrorCode.INTERNAL -> "다시 생성해 보세요."

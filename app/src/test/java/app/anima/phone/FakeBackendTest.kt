@@ -95,7 +95,7 @@ class FakeBackendTest {
 
     @Test fun `고른 크기로 그리고 미리보기도 비율이 같다`() = runTest {
         val caps = backend.capabilities()
-        assertEquals(caps.sizes, caps.sizeGroups.flatMap { g -> g.options.map { it.size } })
+        assertEquals(caps.sizes.toSet(), caps.sizeGroups.flatMap { g -> g.options.map { it.size } }.toSet())
         assertEquals(1, caps.sizeGroups.map { g -> g.options.map { it.ratio } }.distinct().size)
         for (size in caps.sizes) {
             val events = backend.generate(request().copy(size = size)).toList()
@@ -106,8 +106,8 @@ class FakeBackendTest {
                 assertTrue(maxOf(p.width, p.height) in 32..168)
             }
         }
-        val (large, small) = caps.sizeGroups.map { backend.estimateSeconds(request().copy(size = it.options.first().size)) }
-        assertEquals(caps.sizeGroups.map { it.approxSeconds }, listOf(large, small))
+        val estimated = caps.sizeGroups.map { backend.estimateSeconds(request().copy(size = it.options.first().size)) }
+        assertEquals(caps.sizeGroups.map { it.approxSeconds }, estimated)
         assertTrue(backend.generate(request().copy(size = Size(640, 640))).toList().last() is GenEvent.Failed)
     }
 

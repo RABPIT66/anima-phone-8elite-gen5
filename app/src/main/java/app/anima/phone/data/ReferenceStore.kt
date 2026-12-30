@@ -6,6 +6,7 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /**
@@ -33,7 +34,12 @@ class ReferenceStore(private val context: Context) {
     /** [keep] 말고는 지운다. 생성 중에는 부르지 않는다(그 그림을 백엔드가 읽고 있을 수 있다). */
     suspend fun deleteExcept(keep: List<Uri>) = withContext(Dispatchers.IO) {
         val kept = keep.mapNotNull { it.path }.map(::File)
-        dir.listFiles()?.filter { it !in kept }?.forEach { it.delete() }
+        dir.listFiles()?.filter { it !in kept }?.forEach { file ->
+            var attempts = 0
+            while (file.exists() && !file.delete() && attempts++ < 5) {
+                delay(40)
+            }
+        }
         Unit
     }
 }

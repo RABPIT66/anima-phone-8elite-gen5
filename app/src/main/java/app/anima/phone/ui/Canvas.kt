@@ -84,7 +84,7 @@ fun maxPictureHeight(): Dp = (LocalConfiguration.current.screenHeightDp * 0.62f)
 @Composable
 fun EmptyCanvas() {
     Text(
-        "아래에 프롬프트를 쓰고 생성을 누르면\n여기에 그림이 나옵니다",
+        "태그를 검색하거나 추천 카드를 눌러\n프롬프트를 조립한 뒤 생성하세요",
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         textAlign = TextAlign.Center,
     )
@@ -92,14 +92,21 @@ fun EmptyCanvas() {
 
 /** [preview]는 파일을 다 읽을 때까지 자리가 비지 않게 대신 보인다. 다 읽으면 [onLoaded]를 부른다. */
 @Composable
-fun ResultCanvas(file: File, prompt: String, preview: Bitmap? = null, onLoaded: () -> Unit = {}, onOpen: () -> Unit) {
+fun ResultCanvas(
+    file: File,
+    prompt: String,
+    preview: Bitmap? = null,
+    onLoaded: () -> Unit = {},
+    tag: String = "result",
+    onTap: () -> Unit,
+) {
     val image by rememberImage(file)
     LaunchedEffect(image != null) { if (image != null) onLoaded() }
     if (image == null && preview != null) PreviewImage(preview)
     image?.let {
         Image(
             it, "만든 그림: $prompt",
-            Modifier.fillMaxSize().clickable(onClickLabel = "크게 보기", onClick = onOpen).testTag("result"),
+            Modifier.fillMaxSize().clickable(onClickLabel = "오버레이 전환", onClick = onTap).testTag(tag),
             contentScale = ContentScale.Fit,
         )
     }

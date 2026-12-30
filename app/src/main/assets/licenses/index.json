@@ -36,6 +36,18 @@
    ]
   },
   {
+   "name": "WAI-ANIMA v1.0 (+ Turbo LoRA v0.2)",
+   "by": "WAI0731 / CircleStone Labs",
+   "license": "CircleStone 비상업 라이선스 v1.2 / v1.0, NVIDIA Open Model License",
+   "change": "Turbo LoRA v0.2 합치고 int8 양자화 후 Hexagon HTP v81 NPU용으로 변환",
+   "url": "https://huggingface.co/trapcard66/anima-2b-snapdragon-8elite-gen5/tree/main/WAI-ANIMA",
+   "files": [
+    "circlestone-1.2.txt",
+    "circlestone-1.0.txt",
+    "nvidia-open-model.txt"
+   ]
+  },
+  {
    "name": "Anima Pixel Decoder",
    "by": "sorryhyun",
    "license": "CircleStone 비상업 라이선스 v1.2",

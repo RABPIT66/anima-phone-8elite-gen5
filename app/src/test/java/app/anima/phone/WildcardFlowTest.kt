@@ -48,10 +48,19 @@ class WildcardFlowTest : AppTest() {
 
     private fun prompt() = compose.onNodeWithTag("prompt").fetchSemanticsNode().config[SemanticsProperties.EditableText].text
     private fun write(text: String, tag: String = "prompt") {
-        compose.onNodeWithTag(tag).performScrollTo().performTextReplacement(text)
-        settle()
+        if (tag == "negative") {
+            openNegativeInDrawer()
+            compose.onNodeWithTag("negative").performScrollTo().performTextReplacement(text)
+            settle()
+            closeDrawer()
+        } else {
+            closeDrawer()
+            clearPromptChips()
+            inputPrompt(text, replace = true, closeAfter = true)
+        }
     }
     private fun press() {
+        closeDrawer()
         compose.onNodeWithTag("generate").assertIsEnabled().performClick()
         settle(20)
     }
@@ -60,18 +69,14 @@ class WildcardFlowTest : AppTest() {
         waitFor("결과 그림") { showsTag("result") }
     }
     private val last get() = app.history.entries.value.first().info
-    private fun openResult() {
-        compose.onNodeWithTag("result").performScrollTo().performClick()
-        settle()
-        waitFor("한 장 보기") { showsTag("detail") }
-    }
+    private fun openResult() = openLatestDetailViaHistory()
     private fun openSettings() {
-        compose.onNodeWithTag("openSettings").performClick()
+        openDrawer()
+        compose.onNodeWithTag("settingsTab:sys").performClick()
         settle()
     }
     private fun back() {
-        compose.onNodeWithContentDescription("뒤로").performClick()
-        settle()
+        closeDrawer()
     }
 
     @Test fun `선택지는 인터넷 없이 펼치고 적은 글도 남긴다`() {
@@ -94,7 +99,7 @@ class WildcardFlowTest : AppTest() {
         settle()
         screenshot(activity, "70_wildcard_detail")
         tapText("이 설정으로 만들기")
-        assertEquals(job.request.prompt.replace("{x}", "\\{x\\}"), prompt())
+        assertEquals(job.request.prompt.replace("{x}", "\\{x\\}"), app.drafts.load().prompt)
         assertTrue(app.drafts.load().run { seedFixed && seedText == job.request.seed.toString() })
         press()
         assertEquals("같은 그림이 나온다", job.request, (app.controller.state.value as GenState.Running).job.request)
@@ -108,7 +113,8 @@ class WildcardFlowTest : AppTest() {
     }
 
     @Test fun `문법이 없는 글은 전과 똑같이 넘긴다`() {
-        val text = "1girl ,,  (long hair:1.2), a|b, 5$,"
+        write("", "negative")
+        val text = "1girl, (long hair:1.2), a|b, 5$"
         write(text)
         press()
         assertEquals(text, (app.controller.state.value as GenState.Running).job.request.prompt)
@@ -135,11 +141,12 @@ class WildcardFlowTest : AppTest() {
 
     @Test fun `설정에서 아이디를 넣고 이름을 골라 만든다`() {
         openSettings()
-        assertTrue(shows("아이디를 넣으면") && shows("# 메모"))
-        compose.onNodeWithTag("wakaakaUser").performTextInput("ghost")
+        compose.onNodeWithTag("wakaakaUser").performScrollTo()
+        assertTrue(shows("아이디를 넣으면") && shows("프롬프트 문법 요약"))
+        compose.onNodeWithTag("wakaakaUser").performScrollTo().performTextInput("ghost")
         compose.mainClock.advanceTimeBy(1000)
         waitFor("없는 유저") { shows("그런 유저가 없습니다") }
-        compose.onNodeWithTag("wakaakaUser").performTextReplacement("mine")
+        compose.onNodeWithTag("wakaakaUser").performScrollTo().performTextReplacement("mine")
         compose.mainClock.advanceTimeBy(1000)
         waitFor("목록") { shows("와일드카드 3개를 쓸 수 있습니다") }
         settle(500)
@@ -147,7 +154,8 @@ class WildcardFlowTest : AppTest() {
         assertEquals("mine", app.settings.wakaakaUser)
         back()
 
-        compose.onNodeWithTag("prompt").performScrollTo().performClick()
+        openTagDrawer()
+        compose.onNodeWithTag("prompt").performClick()
         keyboard(true)
         compose.onNodeWithTag("prompt").performTextInput("{solo|\${")
         waitFor("이름 목록") { showsTag("tag") }
@@ -160,6 +168,7 @@ class WildcardFlowTest : AppTest() {
         assertEquals("{solo|\${눈 > 색}", prompt())
         assertEquals(mapOf("눈 > 색" to EYES), app.drafts.load().wildcards)
         keyboard(false)
+        closeTagDrawer()
 
         write("\${hair}, \${눈 > 색}")
         press()
@@ -181,16 +190,18 @@ class WildcardFlowTest : AppTest() {
         waitFor("이유") { shows("설정에서 와카아카 유저 아이디를 넣어야") }
         compose.onNodeWithTag("generate").assertIsEnabled()
         screenshot(activity, "73_wildcard_error")
-        compose.onNodeWithTag("prompt").performScrollTo().performClick()
+        openTagDrawer()
+        compose.onNodeWithTag("prompt").performClick()
         keyboard(true)
-        compose.onNodeWithTag("prompt").performTextInput(", \${")
+        compose.onNodeWithTag("prompt").performTextInput("\${")
         assertFalse(shows("설정에서 와카아카 유저 아이디를 넣어야"))
         waitFor("안내") { showsTag("wildcardNotice") }
         compose.onNodeWithTag("wildcardNotice").performClick()
         keyboard(false)
         waitFor("설정") { showsTag("wakaakaUser") }
         back()
-        assertEquals("\${hair}, \${", prompt())
+        openTagDrawer()
+        assertEquals("\${", prompt())
     }
 
     @Test fun `받는 중에 취소하거나 고치면 시작하지 않는다`() {

@@ -1,6 +1,7 @@
 package app.anima.phone
 
 import android.content.Intent
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
@@ -45,33 +46,29 @@ class BatchFlowTest : AppTest() {
         settle()
     }
     private fun write(text: String) {
-        compose.onNodeWithTag("prompt").performScrollTo().performTextReplacement(text)
-        settle()
-    }
-    private fun count(n: Int) {
-        tap("count")
-        compose.onNode(hasText("${n}장") and hasClickAction() and hasAnyAncestor(isPopup())).performScrollTo().performClick()
-        settle()
+        clearPromptChips()
+        inputPrompt(text, replace = true, closeAfter = true)
     }
     private fun finish() {
         waitFor("완성") { app.controller.state.value is GenState.Done }
         waitFor("결과 그림") { showsTag("result") }
     }
 
-    @Test fun `장마다 와일드카드를 새로 뽑아 이어서 만든다`() {
+    @Test fun `연속 클릭으로 장마다 와일드카드를 새로 뽑아 이어서 만든다`() {
         write("\${w:$GIRL}, {smile|frown|wink|blush}, {standing|sitting|running|lying}")
+        assertFalse("'1장' 버튼은 제거됐다", showsTag("count"))
         screenshot(activity, "80_count_one")
-        tap("count")
-        screenshot(activity, "81_count_menu")
-        compose.onNode(hasText("4장") and hasAnyAncestor(isPopup())).performClick()
-        settle()
-        compose.onNodeWithTag("generate").assertTextContains("4장 생성", substring = true)
-        screenshot(activity, "82_count_four")
-        assertEquals("다시 열어도 그대로", 4, app.drafts.load().count)
         tap("generate")
         waitFor("시작") { app.controller.state.value is GenState.Running }
-        settle()
-        assertEquals("와일드카드는 한 번만 받는다", 1, server.asked("/bundle"))
+        compose.onNodeWithTag("generate").assertTextContains("추가 생성", substring = true)
+        assertTrue("미리보기 버튼이 표시된다", showsTag("previewToggle"))
+        // 연속 클릭으로 3장을 더 대기열에 추가 (총 4장)
+        repeat(3) {
+            waitFor("추가 생성 버튼") { showsTag("generate") }
+            tap("generate")
+        }
+        waitFor("대기열 반영") { waiting.size == 3 }
+        assertTrue("와일드카드 묶음을 받아 펼친다", server.asked("/bundle") >= 1)
         val all = listOf(now) + waiting
         assertEquals(4, all.size)
         assertEquals("시드가 모두 다르다", 4, all.map { it.request.seed }.toSet().size)
@@ -86,15 +83,16 @@ class BatchFlowTest : AppTest() {
         assertEquals(1, app.history.entries.value.map { it.info.source!!.prompt }.toSet().size)
     }
 
-    @Test fun `시드를 고정하면 1씩 늘린다`() {
+    @Test fun `시드를 고정하면 하단에 표시되고 대기열을 취소하거나 건너뛸 수 있다`() {
         generateToEnd()
-        tapText("이 시드로 고정")
+        tap("seedFooter")
         val seed = app.drafts.load().seedText.toLong()
-        count(3)
-        assertTrue(shows("장마다 시드를 1씩 늘려"))
+        assertTrue("하단 시드 표기에 고정 표시", shows("시드: $seed (고정)"))
         tap("generate")
-        assertEquals(listOf(seed, seed + 1, seed + 2), (listOf(now) + waiting).map { it.request.seed })
-        compose.onNodeWithTag("cancel").assertTextContains("모두 취소")
+        tap("generate")
+        tap("generate")
+        assertEquals(3, (listOf(now) + waiting).size)
+        compose.onNodeWithTag("cancel").assertContentDescriptionEquals("모두 취소")
         tap("skip")
         waitFor("다음 장") { queue.started == 2 && !(app.controller.state.value as GenState.Running).cancelling }
         tap("cancel")
@@ -102,34 +100,36 @@ class BatchFlowTest : AppTest() {
         assertEquals(1, app.history.entries.value.size)
     }
 
-    @Test fun `그리는 동안 다른 그림을 더하고 뺀다`() {
+    @Test fun `그리는 동안 화면 전환 없이 다른 그림을 더하고 뺀다`() {
         startGenerating("first")
-        compose.onNodeWithTag("cancel").assertTextContains("취소")
+        compose.onNodeWithTag("cancel").assertContentDescriptionEquals("취소")
+        assertTrue("1장만 생성해도 진행 오버레이가 표시된다", showsTag("runningQueueOverlay") && showsTag("activeGenOverlayRow"))
         assertFalse("한 장이면 대기열을 보이지 않는다", showsTag("queue") || showsTag("skip"))
-        compose.onNodeWithTag("addMore").performScrollTo()
-        tap("addMore")
+        // 생성 중에도 화면이 전환되지 않고 추가 생성·미리보기 버튼이 그대로 남아 있다
         write("second")
-        count(2)
-        compose.onNodeWithTag("generate").assertTextContains("2장 대기열에 추가")
+        compose.onNodeWithTag("generate").assertTextContains("추가 생성", substring = true)
         screenshot(activity, "84_adding")
         tap("generate")
-        assertTrue(shows("대기열에 2장을 넣었습니다"))
+        tap("generate")
+        assertTrue(shows("대기열에 1장을 넣었습니다"))
         assertEquals("first", now.request.prompt)
         assertEquals(listOf("second", "second"), waiting.map { it.request.prompt })
 
-        tap("addMore")
+        // 좌측 태그 서랍을 열었다가 뒤로 가면 서랍만 닫히고 앱 종료 경고는 뜨지 않는다
+        tap("openTagDrawer")
+        waitFor("좌측 태그 서랍") { showsTag("leftTagDrawer") }
         activity.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
         settle()
-        assertFalse("뒤로 가면 적는 자리만 닫힌다", showsTag("generate") || shows("나가려면 한 번 더"))
-        tap("addMore")
+        assertFalse("뒤로 가면 서랍만 닫힌다", showsTag("leftTagDrawer") || shows("나가려면 한 번 더"))
         write("third")
-        count(1)
         tap("generate")
-        assertEquals(2, compose.onAllNodesWithTag("batch").fetchSemanticsNodes().size)
+        assertEquals(3, compose.onAllNodesWithTag("batch").fetchSemanticsNodes().size)
         compose.mainClock.advanceTimeBy(5000)
         settle()
         screenshot(activity, "85_queue")
-        compose.onAllNodesWithTag("batch")[0].performScrollTo()
+        // 앞의 second 두 배치를 제거하면 third만 남는다
+        compose.onAllNodes(androidx.compose.ui.test.hasContentDescription("대기열에서 빼기"))[0].performClick()
+        settle()
         compose.onAllNodes(androidx.compose.ui.test.hasContentDescription("대기열에서 빼기"))[0].performClick()
         settle()
         assertEquals(listOf("third"), waiting.map { it.request.prompt })
@@ -139,7 +139,6 @@ class BatchFlowTest : AppTest() {
 
     @Test fun `와일드카드를 받는 사이에 앞 그림이 끝나도 이어서 만든다`() {
         startGenerating("first")
-        tap("addMore")
         write("\${w:$GIRL}")
         val hold = CountDownLatch(1)
         server.hold = hold
@@ -155,10 +154,11 @@ class BatchFlowTest : AppTest() {
     @Test fun `기다리는 그림의 참조는 지우지 않고 그리는 중에는 고르지 못한다`() {
         write("with reference")
         pickReference(0)
+        closeTagDrawer()
         val file = File(app.drafts.load().references.single().image.path!!)
-        count(2)
         tap("generate")
-        tap("addMore")
+        tap("generate")
+        openReferencesTab()
         while (shadowOf(activity).nextStartedActivity != null) Unit
         compose.onNodeWithTag("reference0").performScrollTo().performClick()
         settle()
@@ -172,6 +172,7 @@ class BatchFlowTest : AppTest() {
         settle()
         assertTrue(app.drafts.load().references.isEmpty())
         assertTrue(file.exists())
+        closeTagDrawer()
         finish()
         assertEquals("둘 다 참조를 읽었다", 2, app.history.entries.value.size)
     }
@@ -179,8 +180,7 @@ class BatchFlowTest : AppTest() {
     @Test fun `거듭 실패하면 남겨 두고 이어서 만들거나 비운다`() {
         choose(FakeScenario.LOW_MEMORY)
         write("a cat")
-        count(4)
-        tap("generate")
+        repeat(4) { tap("generate") }
         waitFor("멈춤") { app.controller.state.value is GenState.Failed }
         settle()
         assertTrue(shows("기다리던 그림 2장"))
@@ -193,18 +193,17 @@ class BatchFlowTest : AppTest() {
         assertFalse(showsTag("stopped"))
 
         choose(FakeScenario.LOW_MEMORY)
-        tap("generate")
+        repeat(3) { tap("generate") }
         waitFor("멈춤") { app.controller.state.value is GenState.Failed }
         settle()
-        tapText("비우기")
+        tap("clearQueue")
         assertFalse(showsTag("stopped"))
         compose.onNodeWithTag("generate").assertIsEnabled()
     }
 
     @Test fun `화면이 없어도 서비스가 끝까지 붙잡고 한 번만 알린다`() {
         write("a cat")
-        count(3)
-        tap("generate")
+        repeat(3) { tap("generate") }
         val service = Robolectric.buildService(GenerationService::class.java, Intent()).create().startCommand(0, 1)
         settle(2000)
         val manager = shadowOf(app.getSystemService(android.app.NotificationManager::class.java))
