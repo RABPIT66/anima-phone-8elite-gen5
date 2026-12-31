@@ -222,14 +222,37 @@ fun MainScreen(
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var settingsTab by rememberSaveable { mutableStateOf(0) } // 0 = 생성, 1 = 시스템
     val searchQuery by vm.promptSearchQuery.collectAsStateWithLifecycle()
+    val uiScope = rememberCoroutineScope()
+    var pendingUnknownTags by remember { mutableStateOf<Pair<String, List<String>>?>(null) }
 
-    val commitSearchQuery: () -> Unit = {
+    val commitSearchQueryImmediate: () -> Unit = {
         val raw = vm.promptSearchQuery.value.trim()
         if (raw.isNotEmpty()) {
             vm.addPromptTags(raw)
             vm.setPromptSearchQuery("")
             vm.suggestions.close()
         }
+    }
+
+    val requestCommitTypedTags: (String) -> Unit = { rawInput ->
+        val raw = rawInput.trim()
+        if (raw.isNotEmpty()) {
+            uiScope.launch {
+                val unknown = vm.findUnknownTags(raw)
+                if (unknown.isEmpty()) {
+                    vm.addPromptTags(raw)
+                    vm.setPromptSearchQuery("")
+                    vm.suggestions.close()
+                } else {
+                    vm.playSound(UiSound.WARNING)
+                    pendingUnknownTags = raw to unknown
+                }
+            }
+        }
+    }
+
+    val commitSearchQuery: () -> Unit = {
+        requestCommitTypedTags(vm.promptSearchQuery.value)
     }
 
     val openTagDrawer: (TagDrawerTab, String?) -> Unit = { tab, catId ->
@@ -317,38 +340,57 @@ fun MainScreen(
 
             // 메인 분할 작업 공간: 좌측 76% 캔버스(좌측 태그 서랍 오버레이 포함) + 우측 24% 실시간 태그 레일
             // 키보드가 올라와도 별도 화면으로 전환하지 않고 우측 24% 태그 레일과 좌측 태그 카드 서랍을 그대로 유지한다.
+            // 검색 입력 시 키 입력마다 무거운 검색 로직을 돌리지 않고 입력값만 즉시 반영한 뒤 비동기 디바운스 처리한다.
+            LaunchedEffect(searchQuery, dict, showAdvancedTags, searchExpandThreshold) {
+                val q = searchQuery
+                if (q.isBlank()) {
+                    vm.suggestions.close()
+                    return@LaunchedEffect
+                }
+                val at = q.length
+                val ref = RefSlot.at(q, at)
+                if (ref != null) {
+                    vm.suggestions.lookName(ref.query) { picked ->
+                        val (replaced, _) = RefSlot.put(q, ref, picked)
+                        vm.setPromptSearchQuery(replaced)
+                    }
+                    return@LaunchedEffect
+                }
+                val threshold = searchExpandThreshold
+                if (threshold <= 0) {
+                    vm.suggestions.close()
+                    return@LaunchedEffect
+                }
+                // 짧은 입력 지연(120ms)으로 한글 자모 조합/연속 타이핑 중 불필요한 재탐색 방지
+                kotlinx.coroutines.delay(120L)
+                val wbFound = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    dict?.search(q, includeAdvanced = showAdvancedTags, categoryId = null, limit = threshold.coerceAtLeast(1)).orEmpty()
+                }
+                if (wbFound.size < threshold) {
+                    val slot = TagSlot.at(q, at)
+                    val exclude = wbFound.map { WorkbenchDictionary.canonicalNorm(it.tag) }.toSet()
+                    vm.suggestions.look(slot, typed = true, allowExactMatch = true, excludeNorms = exclude) { picked ->
+                        vm.addSearchedTag(picked)
+                        vm.setPromptSearchQuery("")
+                    }
+                } else {
+                    vm.suggestions.close()
+                }
+            }
+
             val handleTagSearchQuery: (String) -> Unit = { next ->
                 val insideBrace = next.count { it == '{' } > next.count { it == '}' }
                 if (!insideBrace && next.endsWith(",")) {
                     val before = next.dropLast(1).trim()
-                    if (before.isNotEmpty()) vm.addPromptTags(before)
-                    vm.setPromptSearchQuery("")
-                    vm.suggestions.close()
+                    if (before.isNotEmpty()) {
+                        vm.setPromptSearchQuery(before)
+                        requestCommitTypedTags(before)
+                    } else {
+                        vm.setPromptSearchQuery("")
+                        vm.suggestions.close()
+                    }
                 } else {
                     vm.setPromptSearchQuery(next)
-                    val at = next.length
-                    val ref = RefSlot.at(next, at)
-                    val slot = if (ref == null) TagSlot.at(next, at) else null
-                    if (ref != null) {
-                        vm.suggestions.lookName(ref.query) { picked ->
-                            val (replaced, _) = RefSlot.put(next, ref, picked)
-                            vm.setPromptSearchQuery(replaced)
-                        }
-                    } else {
-                        val threshold = searchExpandThreshold
-                        val wbFound = if (next.isNotBlank()) {
-                            dict?.search(next, includeAdvanced = showAdvancedTags, limit = threshold.coerceAtLeast(1)).orEmpty()
-                        } else emptyList()
-                        if (next.isNotBlank() && threshold > 0 && wbFound.size < threshold) {
-                            val exclude = wbFound.map { WorkbenchDictionary.canonicalNorm(it.tag) }.toSet()
-                            vm.suggestions.look(slot, typed = true, allowExactMatch = true, excludeNorms = exclude) { picked ->
-                                vm.addSearchedTag(picked)
-                                vm.setPromptSearchQuery("")
-                            }
-                        } else {
-                            vm.suggestions.close()
-                        }
-                    }
                 }
             }
 
@@ -546,7 +588,7 @@ fun MainScreen(
                     draft = draft,
                     latest = latest,
                     pendingQuery = searchQuery,
-                    onCommitQuery = commitSearchQuery,
+                    onCommitQuery = commitSearchQueryImmediate,
                     running = running,
                     importing = importing,
                     failed = failed,
@@ -585,6 +627,45 @@ fun MainScreen(
                     onLicenses()
                 },
                 onClose = { settingsOpen = false },
+            )
+        }
+
+        // 어떤 태그 사전에도 등록되지 않은 태그를 직접 입력 시도할 때 확인 다이얼로그
+        pendingUnknownTags?.let { (rawToAdd, unknownList) ->
+            AlertDialog(
+                onDismissRequest = {
+                    vm.playSound(UiSound.CANCEL)
+                    pendingUnknownTags = null
+                },
+                modifier = Modifier.testTag("unknownTagConfirmDialog"),
+                title = { Text("사전에 없는 태그 확인") },
+                text = {
+                    Text(
+                        "다음 태그는 어떤 태그 사전에도 등록되어 있지 않습니다.\n\n" +
+                            unknownList.joinToString("\n") { "• $it" } +
+                            "\n\n그래도 프롬프트에 입력할까요?",
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingUnknownTags = null
+                            vm.addPromptTags(rawToAdd)
+                            vm.setPromptSearchQuery("")
+                            vm.suggestions.close()
+                        },
+                        modifier = Modifier.testTag("confirmUnknownTag"),
+                    ) { Text("입력") }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            vm.playSound(UiSound.CANCEL)
+                            pendingUnknownTags = null
+                        },
+                        modifier = Modifier.testTag("cancelUnknownTag"),
+                    ) { Text("취소") }
+                },
             )
         }
     }
@@ -1080,53 +1161,31 @@ private fun UnifiedCanvasContent(
             }
         }
 
-        // 우측 상단: 이미지 모드면 저장 버튼(30% 확대, 공유 제거), Depth 모드면 키포인트 토글만 표시
+        // 우측 상단: Depth 모드면 키포인트 토글만 표시 (저장은 기록 화면에서만 수행)
         AnimatedVisibility(
-            visible = overlayVisible && ((showDepth && match != null) || (!showDepth && currentEntry != null)),
+            visible = overlayVisible && showDepth && match != null,
             enter = fadeIn(tween(180)),
             exit = fadeOut(tween(180)),
             modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
         ) {
-            if (showDepth && match != null) {
-                Box(
-                    Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(if (showKeypoints) GLASS_ACTIVE else GLASS_BG)
-                        .border(1.dp, GLASS_BORDER, RoundedCornerShape(999.dp))
-                        .clickable {
-                            vm.playSound(UiSound.SELECT)
-                            vm.setShowKeypoints(!showKeypoints)
-                        }
-                        .padding(horizontal = 9.dp, vertical = 5.dp)
-                        .testTag("toggleDepthKeypoints"),
-                ) {
-                    Text(
-                        if (showKeypoints) "키포인트 ON" else "키포인트 OFF",
-                        color = Color.White,
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, shadow = OVERLAY_SHADOW),
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            } else if (!showDepth && currentEntry != null) {
-                Box(
-                    Modifier
-                        .clip(CircleShape)
-                        .background(GLASS_BG)
-                        .border(1.dp, GLASS_BORDER, CircleShape)
-                        .padding(3.dp)
-                        .testTag("resultOverlayBar"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    OverlayIconAction(
-                        iconRes = R.drawable.ic_download,
-                        description = "저장",
-                        tag = "overlaySave",
-                        onClick = {
-                            vm.playSound(UiSound.SELECT)
-                            vm.saveToGallery(currentEntry)
-                        },
-                    )
-                }
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (showKeypoints) GLASS_ACTIVE else GLASS_BG)
+                    .border(1.dp, GLASS_BORDER, RoundedCornerShape(999.dp))
+                    .clickable {
+                        vm.playSound(UiSound.SELECT)
+                        vm.setShowKeypoints(!showKeypoints)
+                    }
+                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                    .testTag("toggleDepthKeypoints"),
+            ) {
+                Text(
+                    if (showKeypoints) "키포인트 ON" else "키포인트 OFF",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, shadow = OVERLAY_SHADOW),
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
 
@@ -2563,11 +2622,10 @@ private fun ModelDropdownSection(
     }
 }
 
-/** 스텝 수(기본 8, 4~24) · 고정밀 1-Pass 토글 · 비선형 CFG 슬라이더. */
+/** 스텝 수(기본 8, 4~24) · 비선형 CFG 슬라이더. */
 @Composable
 private fun StepsAndCfgSection(vm: MainViewModel, draft: Draft) {
     val colors = MaterialTheme.colorScheme
-    val onePass by vm.onePassHighRes.collectAsStateWithLifecycle()
 
     var dragSteps by remember { mutableFloatStateOf(draft.steps.toFloat()) }
     LaunchedEffect(draft.steps) { dragSteps = draft.steps.toFloat() }
@@ -2621,28 +2679,6 @@ private fun StepsAndCfgSection(vm: MainViewModel, draft: Draft) {
             .semantics { contentDescription = "스텝 수"; stateDescription = "${shownSteps}스텝" },
         colors = SliderDefaults.colors(inactiveTrackColor = colors.surfaceContainerHighest),
     )
-
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable {
-                vm.playSound(UiSound.SELECT)
-                vm.setOnePassHighRes(!onePass)
-            }
-            .padding(vertical = 4.dp),
-        Arrangement.SpaceBetween,
-        Alignment.CenterVertically,
-    ) {
-        Text("고정밀 1-Pass (전 스텝 고해상도)", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-        Switch(
-            checked = onePass,
-            onCheckedChange = {
-                vm.playSound(UiSound.SELECT)
-                vm.setOnePassHighRes(it)
-            },
-            modifier = Modifier.testTag("toggleOnePass"),
-        )
-    }
 
     val cfgStops = Draft.CFG_STOPS
     val currentCfgIdx = remember(draft.cfg) { Draft.cfgStopIndex(draft.cfg) }

@@ -56,7 +56,7 @@ class OldDraftTest {
             advance(100); compose.waitForIdle()
             assertTrue(System.nanoTime() < deadline)
         } while (compose.onAllNodes(hasContentDescription("고른 참조 그림 2")).fetchSemanticsNodes().isEmpty())
-        compose.onNodeWithTag("two").performScrollTo().assertIsOn()
+        compose.onNodeWithTag("two").assertIsOn()
         advance(500); compose.waitForIdle()
         screenshot(compose.activity, shot)
         compose.onNodeWithTag("closeTagDrawer").performClick()

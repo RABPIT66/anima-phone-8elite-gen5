@@ -8,7 +8,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -226,223 +225,203 @@ fun ExpressionMixerPanel(
             .testTag("expressionMixerPanel"),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // 1. 상단 바: 자동 표정 토글 + 초기화 버튼
+        // 1. 상단 바: 분위기 선택 드롭다운 (9개 카테고리) + 초기화 버튼 (중복 자동 표정 토글 제거)
         Row(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (autoEnabled) autoAccent.copy(alpha = 0.12f) else colors.surfaceContainerLow)
-                .border(1.dp, if (autoEnabled) autoAccent.copy(alpha = 0.5f) else colors.outlineVariant, RoundedCornerShape(10.dp))
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            Arrangement.SpaceBetween,
-            Alignment.CenterVertically,
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    if (autoEnabled) "⚡ 자동 표정 켜짐" else "자동 표정",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Bold,
-                    color = if (autoEnabled) autoAccent else colors.onSurface,
-                )
-                Text(
-                    if (autoEnabled) {
-                        if (snap.autoTags.isNotEmpty()) "생성 시 +${snap.autoTags.size}개 자동 보완" else "장면 태그에 맞춰 자동 보완"
-                    } else {
-                        "ON 시 장면 Lift로 부족한 표정 자동 추가"
-                    },
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(
+            Box(Modifier.weight(1f)) {
+                val moodMeta = snap.effMood?.let { eng.moodFamilyByTag[it]?.first }
+                val moodText = when {
+                    snap.effMood != null -> {
+                        val kor = eng.korOf(snap.effMood)
+                        if (snap.isLiftAuto) "⚡ 자동: $kor (${snap.effMood})"
+                        else "${moodMeta?.label?.let { "$it · " } ?: ""}$kor (${snap.effMood})"
+                    }
+                    else -> "⚡ 분위기 자동 추정 (태그 추가 시 지정)"
+                }
+                val liftRec = snap.effMood?.let { snap.est.byTag[it] }
+                Row(
                     Modifier
-                        .clip(RoundedCornerShape(7.dp))
-                        .border(1.dp, colors.outlineVariant, RoundedCornerShape(7.dp))
-                        .clickable { vm.clearExpressionMixer() }
-                        .padding(horizontal = 7.dp, vertical = 4.dp)
-                        .testTag("exprClearBtn"),
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (snap.isLiftAuto) autoAccent.copy(alpha = 0.08f) else colors.surfaceContainerLow)
+                        .border(
+                            1.dp,
+                            when {
+                                snap.isLiftAuto -> autoAccent.copy(alpha = 0.55f)
+                                snap.userMood != null -> colors.primary
+                                else -> colors.outlineVariant
+                            },
+                            RoundedCornerShape(9.dp),
+                        )
+                        .clickable { moodMenuOpen = true }
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("exprMoodTrigger"),
+                    Arrangement.SpaceBetween,
+                    Alignment.CenterVertically,
                 ) {
-                    Text("↺ 초기화", style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp), color = colors.onSurfaceVariant)
-                }
-                Switch(
-                    checked = autoEnabled,
-                    onCheckedChange = vm::setAutoExpressionEnabled,
-                    modifier = Modifier.testTag("exprAutoToggle"),
-                )
-            }
-        }
-
-        // 2. Top-5 추천 분위기 퀵 스위처
-        if (snap.top5Moods.isNotEmpty()) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .testTag("exprTop5Row"),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                for (item in snap.top5Moods) {
-                    val active = item.active
-                    Row(
-                        Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (active) colors.primaryContainer else colors.surfaceContainerLow)
-                            .border(1.dp, if (active) colors.primary else colors.outlineVariant, RoundedCornerShape(8.dp))
-                            .clickable { vm.pickTopExpressionMood(item.tag) }
-                            .padding(horizontal = 8.dp, vertical = 5.dp)
-                            .testTag("exprTopMood:${item.tag}"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            "${item.rank}",
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.sp),
-                            color = if (active) colors.primary else colors.onSurfaceVariant,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            item.label,
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                            color = if (active) colors.primary else colors.onSurface,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1,
-                        )
-                        Text(
-                            "×${String.format(Locale.US, "%.1f", item.lift)}",
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.sp),
-                            color = if (active) colors.primary else colors.tertiary,
-                        )
-                    }
-                }
-            }
-        }
-
-        // 3. 분위기 선택 드롭다운 (9개 카테고리)
-        Box(Modifier.fillMaxWidth()) {
-            val moodMeta = snap.effMood?.let { eng.moodFamilyByTag[it]?.first }
-            val moodText = when {
-                snap.effMood != null -> {
-                    val kor = eng.korOf(snap.effMood)
-                    if (snap.isLiftAuto) "⚡ 자동: $kor (${snap.effMood})"
-                    else "${moodMeta?.label?.let { "$it · " } ?: ""}$kor (${snap.effMood})"
-                }
-                else -> "⚡ 분위기 자동 추정 (태그 추가 시 지정)"
-            }
-            val liftRec = snap.effMood?.let { snap.est.byTag[it] }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(if (snap.isLiftAuto) autoAccent.copy(alpha = 0.08f) else colors.surfaceContainerLow)
-                    .border(
-                        1.dp,
-                        when {
-                            snap.isLiftAuto -> autoAccent.copy(alpha = 0.55f)
-                            snap.userMood != null -> colors.primary
-                            else -> colors.outlineVariant
-                        },
-                        RoundedCornerShape(9.dp),
-                    )
-                    .clickable { moodMenuOpen = true }
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
-                    .testTag("exprMoodTrigger"),
-                Arrangement.SpaceBetween,
-                Alignment.CenterVertically,
-            ) {
-                Text(
-                    moodText,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (snap.isLiftAuto) autoAccent else colors.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (snap.isLiftAuto && liftRec != null) {
-                        Text(
-                            "×${String.format(Locale.US, "%.1f", liftRec.lift)}",
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
-                            color = autoAccent,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                    Text("▾", color = colors.onSurfaceVariant)
-                }
-            }
-            DropdownMenu(
-                expanded = moodMenuOpen,
-                onDismissRequest = { moodMenuOpen = false },
-                modifier = Modifier.fillMaxWidth(0.75f),
-            ) {
-                DropdownMenuItem(
-                    text = { Text("⚡ 분위기 자동 추정 / 해제", fontWeight = FontWeight.SemiBold) },
-                    onClick = {
-                        moodMenuOpen = false
-                        vm.setExpressionMoodTag(null)
-                    },
-                )
-                val famById = eng.moodFamilies.associateBy { it.id }
-                for (cat in ExpressionEngine.MOOD_CATEGORIES) {
-                    val fam = famById[cat.id] ?: continue
-                    if (fam.tiers.isEmpty()) continue
-                    HorizontalDivider()
                     Text(
-                        cat.title,
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
-                        color = colors.onSurfaceVariant,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        moodText,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (snap.isLiftAuto) autoAccent else colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
-                    for (tier in fam.tiers) {
-                        val nt = ExpressionEngine.norm(tier.tag)
-                        val rec = snap.est.byTag[nt]
-                        val selected = nt == snap.effMood
-                        DropdownMenuItem(
-                            text = {
-                                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                                    Text(
-                                        "${eng.korOf(nt)} ($nt)",
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                        color = if (selected) colors.primary else colors.onSurface,
-                                    )
-                                    if (rec != null) {
-                                        Text(
-                                            "×${String.format(Locale.US, "%.1f", rec.lift)}",
-                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
-                                            color = colors.tertiary,
-                                        )
-                                    }
-                                }
-                            },
-                            onClick = {
-                                moodMenuOpen = false
-                                vm.setExpressionMoodTag(nt)
-                            },
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (snap.isLiftAuto && liftRec != null) {
+                            Text(
+                                "×${String.format(Locale.US, "%.1f", liftRec.lift)}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                color = autoAccent,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Text("▾", color = colors.onSurfaceVariant)
+                    }
+                }
+                DropdownMenu(
+                    expanded = moodMenuOpen,
+                    onDismissRequest = { moodMenuOpen = false },
+                    modifier = Modifier.fillMaxWidth(0.75f),
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("⚡ 분위기 자동 추정 / 해제", fontWeight = FontWeight.SemiBold) },
+                        onClick = {
+                            moodMenuOpen = false
+                            vm.setExpressionMoodTag(null)
+                        },
+                    )
+                    val famById = eng.moodFamilies.associateBy { it.id }
+                    for (cat in ExpressionEngine.MOOD_CATEGORIES) {
+                        val fam = famById[cat.id] ?: continue
+                        if (fam.tiers.isEmpty()) continue
+                        HorizontalDivider()
+                        Text(
+                            cat.title,
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                            color = colors.onSurfaceVariant,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                         )
+                        for (tier in fam.tiers) {
+                            val nt = ExpressionEngine.norm(tier.tag)
+                            val rec = snap.est.byTag[nt]
+                            val selected = nt == snap.effMood
+                            DropdownMenuItem(
+                                text = {
+                                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                                        Text(
+                                            "${eng.korOf(nt)} ($nt)",
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (selected) colors.primary else colors.onSurface,
+                                        )
+                                        if (rec != null) {
+                                            Text(
+                                                "×${String.format(Locale.US, "%.1f", rec.lift)}",
+                                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                                color = colors.tertiary,
+                                            )
+                                        }
+                                    }
+                                },
+                                onClick = {
+                                    moodMenuOpen = false
+                                    vm.setExpressionMoodTag(nt)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(colors.surfaceContainerLow)
+                    .border(1.dp, colors.outlineVariant, RoundedCornerShape(9.dp))
+                    .clickable { vm.clearExpressionMixer() }
+                    .padding(horizontal = 8.dp, vertical = 8.dp)
+                    .testTag("exprClearBtn"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("↺ 초기화", style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp), color = colors.onSurfaceVariant, fontWeight = FontWeight.Medium)
+            }
+        }
+
+        // 2. Top-5 추천 분위기 2층 고정 그리드 (위 3개 + 아래 2개, 좌우 스크롤 제거)
+        if (snap.top5Moods.isNotEmpty()) {
+            val topRow = snap.top5Moods.take(3)
+            val bottomRow = snap.top5Moods.drop(3).take(2)
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .testTag("exprTop5Row"),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                for (rowItems in listOf(topRow, bottomRow)) {
+                    if (rowItems.isEmpty()) continue
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        for (item in rowItems) {
+                            val active = item.active
+                            Row(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (active) colors.primaryContainer else colors.surfaceContainerLow)
+                                    .border(1.dp, if (active) colors.primary else colors.outlineVariant, RoundedCornerShape(8.dp))
+                                    .clickable { vm.pickTopExpressionMood(item.tag) }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp)
+                                    .testTag("exprTopMood:${item.tag}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                Text(
+                                    "${item.rank}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.sp),
+                                    color = if (active) colors.primary else colors.onSurfaceVariant,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    item.label,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                    color = if (active) colors.primary else colors.onSurface,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    "×${String.format(Locale.US, "%.1f", item.lift)}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.sp),
+                                    color = if (active) colors.primary else colors.tertiary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 4. Hero 표정 미리보기 + 눈/입 스테퍼 나란히 배치
+        // 3. Hero 표정 미리보기(확대) + 4단 효과 슬라이더 나란히 배치
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.Top,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            // 좌측: 치비 표정 프리뷰 캔버스
+            // 좌측: 확대된 치비 표정 프리뷰 캔버스
             Column(
-                Modifier.width(124.dp),
+                Modifier.width(136.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Box(
                     Modifier
-                        .size(124.dp)
+                        .size(136.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .border(
                             1.5.dp,
@@ -488,49 +467,11 @@ fun ExpressionMixerPanel(
                 )
             }
 
-            // 우측: 눈/입 인라인 스테퍼 + 4단 효과 슬라이더
+            // 우측: 4단 효과 슬라이더 (홍조, 눈물, 땀, 떨림)
             Column(
                 Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                val isAutoEye = snap.userEye == null && snap.autoEyeOut != null
-                val eyeTagShown = snap.userEye ?: snap.autoEyeOut
-                val eyeLabel = when {
-                    eyeTagShown != null -> (if (isAutoEye) "⚡ " else "") + (if (translateTags) eng.korOf(eyeTagShown) else eyeTagShown)
-                    else -> "일반"
-                }
-                PartStepperRow(
-                    title = "눈",
-                    value = eyeLabel,
-                    isAuto = isAutoEye,
-                    isUser = snap.userEye != null,
-                    autoAccent = autoAccent,
-                    onPrev = { vm.stepExpressionEye(-1) },
-                    onNext = { vm.stepExpressionEye(1) },
-                    onReset = { vm.selectExpressionEye(ExpressionEngine.NORMAL_NONE) },
-                    tagPrefix = "exprEye",
-                )
-
-                val isAutoMouth = snap.userMouth == null && !snap.mouthOccluded && snap.autoMouthOut != null
-                val mouthTagShown = snap.userMouth ?: snap.autoMouthOut
-                val mouthLabel = when {
-                    mouthTagShown != null -> (if (isAutoMouth) "⚡ " else "") + (if (translateTags) eng.korOf(mouthTagShown) else mouthTagShown)
-                    snap.mouthOccluded -> "생략(가림)"
-                    else -> "일반"
-                }
-                PartStepperRow(
-                    title = "입",
-                    value = mouthLabel,
-                    isAuto = isAutoMouth,
-                    isUser = snap.userMouth != null,
-                    autoAccent = autoAccent,
-                    onPrev = { vm.stepExpressionMouth(-1) },
-                    onNext = { vm.stepExpressionMouth(1) },
-                    onReset = { vm.selectExpressionMouth(ExpressionEngine.NORMAL_NONE) },
-                    tagPrefix = "exprMouth",
-                )
-
-                // 4단 효과 슬라이더 (홍조, 눈물, 땀, 떨림)
                 for (spec in ExpressionEngine.FX_SLIDERS) {
                     var curIdx = 0
                     var matchedTag: String? = null
@@ -615,6 +556,46 @@ fun ExpressionMixerPanel(
                     }
                 }
             }
+        }
+
+        // 4. 눈 / 입 스테퍼를 썸네일 아래쪽에 풀폭으로 배치해 한글·영문 명칭이 넉넉히 보이도록 함
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            val isAutoEye = snap.userEye == null && snap.autoEyeOut != null
+            val eyeTagShown = snap.userEye ?: snap.autoEyeOut
+            val eyeLabel = when {
+                eyeTagShown != null -> (if (isAutoEye) "⚡ " else "") + (if (translateTags) eng.korOf(eyeTagShown) else eyeTagShown)
+                else -> "일반"
+            }
+            PartStepperRow(
+                title = "눈",
+                value = eyeLabel,
+                isAuto = isAutoEye,
+                isUser = snap.userEye != null,
+                autoAccent = autoAccent,
+                onPrev = { vm.stepExpressionEye(-1) },
+                onNext = { vm.stepExpressionEye(1) },
+                onReset = { vm.selectExpressionEye(ExpressionEngine.NORMAL_NONE) },
+                tagPrefix = "exprEye",
+            )
+
+            val isAutoMouth = snap.userMouth == null && !snap.mouthOccluded && snap.autoMouthOut != null
+            val mouthTagShown = snap.userMouth ?: snap.autoMouthOut
+            val mouthLabel = when {
+                mouthTagShown != null -> (if (isAutoMouth) "⚡ " else "") + (if (translateTags) eng.korOf(mouthTagShown) else mouthTagShown)
+                snap.mouthOccluded -> "생략(가림)"
+                else -> "일반"
+            }
+            PartStepperRow(
+                title = "입",
+                value = mouthLabel,
+                isAuto = isAutoMouth,
+                isUser = snap.userMouth != null,
+                autoAccent = autoAccent,
+                onPrev = { vm.stepExpressionMouth(-1) },
+                onNext = { vm.stepExpressionMouth(1) },
+                onReset = { vm.selectExpressionMouth(ExpressionEngine.NORMAL_NONE) },
+                tagPrefix = "exprMouth",
+            )
         }
 
         // 5. 접이식 추가 효과 (눈효과 · 보조 · 기호)
@@ -729,26 +710,26 @@ private fun PartStepperRow(
     ) {
         Text(
             title,
-            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
             color = colors.onSurfaceVariant,
             fontWeight = FontWeight.Bold,
-            modifier = Modifier.width(20.dp),
+            modifier = Modifier.width(22.dp),
         )
         Box(
             Modifier
-                .size(24.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .size(30.dp)
+                .clip(RoundedCornerShape(7.dp))
                 .background(colors.surfaceContainerLow)
-                .border(1.dp, colors.outlineVariant, RoundedCornerShape(6.dp))
+                .border(1.dp, colors.outlineVariant, RoundedCornerShape(7.dp))
                 .clickable(onClick = onPrev)
                 .testTag("${tagPrefix}Prev"),
             contentAlignment = Alignment.Center,
-        ) { Text("◀", fontSize = 9.sp, color = colors.onSurface) }
+        ) { Text("◀", fontSize = 10.sp, color = colors.onSurface) }
         Box(
             Modifier
                 .weight(1f)
-                .height(24.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .height(30.dp)
+                .clip(RoundedCornerShape(7.dp))
                 .background(
                     when {
                         isAuto -> autoAccent.copy(alpha = 0.14f)
@@ -763,44 +744,44 @@ private fun PartStepperRow(
                         isUser -> colors.primary
                         else -> colors.outlineVariant
                     },
-                    RoundedCornerShape(6.dp),
+                    RoundedCornerShape(7.dp),
                 )
                 .clickable(onClick = onNext)
-                .padding(horizontal = 4.dp)
+                .padding(horizontal = 8.dp)
                 .testTag("${tagPrefix}Val"),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 value,
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
                 color = when {
                     isAuto -> autoAccent
                     isUser -> colors.primary
                     else -> colors.onSurface
                 },
-                fontWeight = if (isAuto || isUser) FontWeight.Bold else FontWeight.Normal,
+                fontWeight = if (isAuto || isUser) FontWeight.Bold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
         Box(
             Modifier
-                .size(24.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .size(30.dp)
+                .clip(RoundedCornerShape(7.dp))
                 .background(colors.surfaceContainerLow)
-                .border(1.dp, colors.outlineVariant, RoundedCornerShape(6.dp))
+                .border(1.dp, colors.outlineVariant, RoundedCornerShape(7.dp))
                 .clickable(onClick = onNext)
                 .testTag("${tagPrefix}Next"),
             contentAlignment = Alignment.Center,
-        ) { Text("▶", fontSize = 9.sp, color = colors.onSurface) }
+        ) { Text("▶", fontSize = 10.sp, color = colors.onSurface) }
         if (isUser || isAuto) {
             Box(
                 Modifier
-                    .size(22.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(7.dp))
                     .clickable(onClick = onReset),
                 contentAlignment = Alignment.Center,
-            ) { Text("×", fontSize = 12.sp, color = colors.onSurfaceVariant) }
+            ) { Text("×", fontSize = 13.sp, color = colors.onSurfaceVariant) }
         }
     }
 }
@@ -1004,7 +985,7 @@ fun RightRailAutoExpressionCard(
         ) {
             Text(
                 if (autoEnabled) "✨표정" else "표정",
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 8.5.sp, lineHeight = 10.sp),
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.5.sp, lineHeight = 11.sp),
                 color = if (autoEnabled) autoAccent else colors.onSurfaceVariant,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
@@ -1012,68 +993,40 @@ fun RightRailAutoExpressionCard(
             )
             Box(
                 Modifier
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(if (autoEnabled) autoAccent else colors.outlineVariant.copy(alpha = 0.5f))
+                    .heightIn(min = 24.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (autoEnabled) autoAccent else colors.outlineVariant.copy(alpha = 0.65f))
                     .clickable { vm.setAutoExpressionEnabled(!autoEnabled) }
-                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                    .padding(horizontal = 9.dp, vertical = 4.dp)
                     .testTag("railAutoExprToggle"),
+                contentAlignment = Alignment.Center,
             ) {
                 Text(
                     if (autoEnabled) "ON" else "OFF",
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 7.5.sp, lineHeight = 9.sp),
-                    color = if (autoEnabled) Color.White else colors.onSurfaceVariant,
-                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.5.sp, lineHeight = 11.sp),
+                    color = if (autoEnabled) Color.White else colors.onSurface,
+                    fontWeight = FontWeight.ExtraBold,
                 )
             }
         }
-        Row(
+        // 애매한 태그/수치 명칭을 제거하고 크게 확대된 치비 미리보기 얼굴을 배치 (탭 시 표정 믹서 열기)
+        Box(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(5.dp))
+                .aspectRatio(1f)
+                .clip(RoundedCornerShape(8.dp))
+                .border(1.dp, if (autoEnabled) autoAccent.copy(alpha = 0.55f) else colors.outlineVariant, RoundedCornerShape(8.dp))
                 .clickable(onClick = onOpenExpressionMixer)
-                .padding(vertical = 1.dp)
                 .testTag("railOpenExprMixer"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(
-                Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .border(1.dp, colors.outlineVariant, RoundedCornerShape(6.dp)),
-            ) {
-                if (miniLayers.isNotEmpty()) {
-                    ExpressionFacePreview(
-                        layers = miniLayers,
-                        symbols = emptySet(),
-                        loadBitmap = { k, s -> vm.loadExprLayerBitmap(k, s) },
-                        modifier = Modifier.fillMaxSize(),
-                        maxSide = 128,
-                    )
-                }
-            }
-            Column(Modifier.weight(1f)) {
-                val moodLabel = snap?.effMood?.let { m ->
-                    if (eng != null && translateTags) eng.korOf(m) else m
-                } ?: "믹서 열기"
-                Text(
-                    moodLabel,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 8.5.sp, lineHeight = 10.sp),
-                    color = if (autoEnabled) autoAccent else colors.onSurface,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val subText = when {
-                    autoEnabled && snap != null && snap.autoTags.isNotEmpty() -> "+${snap.autoTags.size} 자동"
-                    snap?.est?.best != null -> "×${String.format(Locale.US, "%.1f", snap.est.best.lift)}"
-                    else -> "미리보기"
-                }
-                Text(
-                    subText,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 7.5.sp, lineHeight = 9.sp),
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
+            if (miniLayers.isNotEmpty()) {
+                ExpressionFacePreview(
+                    layers = miniLayers,
+                    symbols = emptySet(),
+                    loadBitmap = { k, s -> vm.loadExprLayerBitmap(k, s) },
+                    modifier = Modifier.fillMaxSize(),
+                    maxSide = 256,
                 )
             }
         }

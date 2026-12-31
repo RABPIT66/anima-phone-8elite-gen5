@@ -14,6 +14,7 @@ enum class UiSound { SELECT, CANCEL, ACTION, WARNING }
 
 class UiSoundPlayer(context: Context) {
     @Volatile var enabled: Boolean = true
+    @Volatile var volume: Float = 1.0f
     private val pool: SoundPool?
     private val ids = HashMap<UiSound, Int>(4)
     private val lastAt = HashMap<UiSound, Long>(4)
@@ -39,6 +40,8 @@ class UiSoundPlayer(context: Context) {
 
     fun play(sound: UiSound) {
         if (!enabled) return
+        val master = volume.coerceIn(0f, 1f)
+        if (master <= 0.001f) return
         val sp = pool ?: return
         val id = ids[sound] ?: return
         val now = SystemClock.elapsedRealtime()
@@ -46,12 +49,13 @@ class UiSoundPlayer(context: Context) {
         val prev = lastAt[sound] ?: 0L
         if (now - prev < gap) return
         lastAt[sound] = now
-        val vol = when (sound) {
+        val base = when (sound) {
             UiSound.SELECT -> 0.85f
             UiSound.CANCEL -> 0.85f
             UiSound.ACTION -> 0.95f
             UiSound.WARNING -> 0.90f
         }
+        val vol = (base * master).coerceIn(0f, 1f)
         runCatching { sp.play(id, vol, vol, 1, 0, 1f) }
     }
 

@@ -84,15 +84,15 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean("autoExpressionDefaultBlush", true)
         set(value) = prefs.edit { putBoolean("autoExpressionDefaultBlush", value) }
 
-    /** 고정밀 1-Pass 모드: 1스텝부터 끝까지 고해상도(768/1024) 레이턴트로 직접 생성해 프롬프트 이해력 극대화 (기본 OFF) */
-    var onePassHighRes: Boolean
-        get() = prefs.getBoolean("onePassHighRes", false)
-        set(value) = prefs.edit { putBoolean("onePassHighRes", value) }
-
     /** 워크벤치 버튼/태그 효과음 출력 여부 (기본 ON) */
     var soundEnabled: Boolean
         get() = prefs.getBoolean("soundEnabled", true)
         set(value) = prefs.edit { putBoolean("soundEnabled", value) }
+
+    /** 워크벤치 SE 효과음 볼륨 (0.0 ~ 1.0, 기본 0.80) */
+    var soundVolume: Float
+        get() = prefs.getFloat("soundVolume", 0.80f).coerceIn(0f, 1f)
+        set(value) = prefs.edit { putFloat("soundVolume", value.coerceIn(0f, 1f)) }
 
     /** 즐겨찾기한 캐릭터 태그 이름 목록 (소문자 정규화) */
     var favoriteCharacters: Set<String>

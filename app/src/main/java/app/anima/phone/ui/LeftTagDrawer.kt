@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -56,12 +57,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeJoin
@@ -95,12 +98,16 @@ import app.anima.phone.data.Draft
 import app.anima.phone.data.KagamiApplyMode
 import app.anima.phone.data.KagamiTagger
 import app.anima.phone.data.RecommendationSort
+import app.anima.phone.data.SamplePrompt
 import app.anima.phone.data.Tag
 import app.anima.phone.data.WorkbenchDictionary
 import app.anima.phone.data.WorkbenchTag
 import kotlin.math.roundToInt
 import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 enum class TagDrawerTab(val label: String) {
     CATALOG("태그"),
@@ -108,6 +115,7 @@ enum class TagDrawerTab(val label: String) {
     CHARACTER("캐릭터"),
     REFERENCES("참조"),
     KAGAMI("WD"),
+    SAMPLES("샘플"),
 }
 
 @Composable
@@ -198,6 +206,7 @@ fun LeftTagDrawer(
             add(TagDrawerTab.CHARACTER)
             if (hasRefSupport) add(TagDrawerTab.REFERENCES)
             if (kagamiEnabled) add(TagDrawerTab.KAGAMI)
+            add(TagDrawerTab.SAMPLES)
         }
     }
 
@@ -330,6 +339,9 @@ fun LeftTagDrawer(
                 TagDrawerTab.KAGAMI -> {
                     DrawerKagamiContent(vm = vm, onOpenSystemSettings = onOpenSystemSettings)
                 }
+                TagDrawerTab.SAMPLES -> {
+                    DrawerSamplesContent(vm = vm, dict = dict, translateTags = translateTags)
+                }
             }
         }
     }
@@ -372,21 +384,49 @@ private fun DrawerCatalogContent(
     val colors = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
     val activeCategory = selectedCategory?.takeUnless { it == WorkbenchDictionary.CHARACTER_GROUP_ID }
-    val showingRecommend = activeCategory == null && query.isBlank()
-    val filtered = remember(dict, query, includeAdvanced, activeCategory, showingRecommend) {
-        if (showingRecommend) return@remember emptyList()
-        val d = dict ?: return@remember emptyList()
-        if (query.isBlank() && activeCategory != null) {
+    // 입력 중 한 글자마다 전체 재필터링하지 않도록 짧은 디바운스를 적용한다(비우기는 즉시 반영).
+    var debouncedQuery by remember { mutableStateOf(query) }
+    LaunchedEffect(query) {
+        if (query.isBlank()) {
+            debouncedQuery = ""
+        } else {
+            delay(110L)
+            debouncedQuery = query
+        }
+    }
+    val isSearching = debouncedQuery.isNotBlank()
+    val showingRecommend = activeCategory == null && !isSearching
+    // 검색어가 있으면 현재 선택된 카테고리에 상관없이 전체 카테고리에서 검색한다.
+    val filtered by produceState<List<WorkbenchTag>>(
+        initialValue = emptyList(),
+        dict,
+        debouncedQuery,
+        includeAdvanced,
+        activeCategory,
+        showingRecommend,
+    ) {
+        if (showingRecommend) {
+            value = emptyList()
+            return@produceState
+        }
+        val d = dict
+        if (d == null) {
+            value = emptyList()
+            return@produceState
+        }
+        value = if (!isSearching && activeCategory != null) {
             d.group(activeCategory)?.allTags?.filter { includeAdvanced || !it.advanced }.orEmpty()
         } else {
-            d.search(query, includeAdvanced = includeAdvanced, categoryId = activeCategory, limit = 180)
+            withContext(Dispatchers.Default) {
+                d.search(debouncedQuery, includeAdvanced = includeAdvanced, categoryId = null, limit = 180)
+            }
         }
     }
     // 카테고리·소분류별로 묶어 `Base 자세 ────────` 형태의 구분 헤더와 여백을 둔다.
-    val sections = remember(filtered, activeCategory) {
+    val sections = remember(filtered, activeCategory, isSearching) {
         val out = LinkedHashMap<String, Pair<String, MutableList<WorkbenchTag>>>()
         for (item in filtered) {
-            val sectionTitle = if (activeCategory != null) {
+            val sectionTitle = if (!isSearching && activeCategory != null) {
                 item.subgroupName.ifBlank { item.groupTitle }
             } else {
                 if (item.subgroupName.isNotBlank() && item.subgroupName != item.groupTitle) {
@@ -813,12 +853,16 @@ private fun DrawerKagamiContent(vm: MainViewModel, onOpenSystemSettings: () -> U
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) vm.analyzeImageWithKagami(uri)
     }
+    val openPicker = {
+        vm.playSound(UiSound.SELECT)
+        pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
     val addedGreen = Color(0xFF16A34A)
     val removedRed = Color(0xFFDC2626)
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("WD (Kagami-24k) 이미지 태그 분석", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-        if (!installed) {
+    if (!installed) {
+        Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("WD (Kagami-24k) 이미지 태그 분석", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
             Text(
                 "Kagami-24k 모델이 아직 설치되지 않았습니다. 시스템 설정에서 다운로드하거나 폴더를 가져오세요.",
                 Modifier.testTag("kagamiNotInstalled"),
@@ -828,320 +872,646 @@ private fun DrawerKagamiContent(vm: MainViewModel, onOpenSystemSettings: () -> U
             OutlinedButton(onClick = onOpenSystemSettings, modifier = Modifier.fillMaxWidth()) {
                 Text("시스템 설정 열기")
             }
-            return
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedButton(
-                onClick = {
-                    vm.playSound(UiSound.SELECT)
-                    pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                },
-                modifier = Modifier.weight(1f).testTag("drawerPickKagamiImage"),
-            ) {
-                Text("이미지 고르기", maxLines = 1, style = MaterialTheme.typography.bodySmall)
-            }
-            if (history.isNotEmpty()) {
-                OutlinedButton(
-                    onClick = { vm.analyzeLatestHistoryWithKagami() },
-                    modifier = Modifier.weight(1f).testTag("drawerAnalyzeLatest"),
-                ) {
-                    Text("최근 생성 분석", maxLines = 1, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
-        when (val st = analysis) {
-            KagamiAnalysisState.Idle -> Text("분석할 이미지를 고르면 워크벤치 15개 카테고리(기본 5분류)로 분류해 원하는 분류만 프롬프트에 반영할 수 있습니다.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-            is KagamiAnalysisState.Running -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                Text("태그 분석 중...", style = MaterialTheme.typography.bodySmall)
-            }
-            is KagamiAnalysisState.Failed -> Text(st.message, style = MaterialTheme.typography.bodySmall, color = colors.error)
-            is KagamiAnalysisState.Ready -> {
-                // 워크벤치 wd-runtime.js와 동일한 기본 5분류(people, pose, expression, body, equipment) + 기준선 롤백 + 상태 필터
-                val baselinePrompt = remember(st.imageUri) { draft.prompt }
-                var enabledBuckets by remember(st.imageUri) { mutableStateOf(KagamiTagger.DEFAULT_5_BUCKETS) }
-                var stateFilter by remember(st.imageUri) { mutableStateOf("all") }
-                var wdQuery by remember(st.imageUri) { mutableStateOf("") }
-                var dragThreshold by remember(threshold) { mutableFloatStateOf(threshold.coerceIn(0.01f, 1.0f)) }
+        return
+    }
 
-                val groups = remember(st.tags, threshold) { KagamiTagger.groupByBucket(st.tags, threshold) }
-                val allGroupIds = remember(groups) { groups.map { it.id }.toSet() }
-                val totalAnalyzed = remember(groups) { groups.sumOf { it.tags.size } }
-                val selectedTags = remember(st.tags, threshold, enabledBuckets) {
-                    KagamiTagger.filterByBuckets(st.tags, threshold, enabledBuckets)
-                }
-                val analyzedNorms = remember(groups) {
-                    groups.flatMap { it.tags }.mapTo(HashSet()) { WorkbenchDictionary.canonicalNorm(it.tag) }
-                }
-                val currentOnlyTags = remember(draft.prompt, analyzedNorms) {
-                    WorkbenchDictionary.splitPromptTokens(draft.prompt).filter { tok ->
-                        WorkbenchDictionary.canonicalNorm(tok.removePrefix("@")) !in analyzedNorms
+    val activeUri = when (val st = analysis) {
+        is KagamiAnalysisState.Running -> st.imageUri
+        is KagamiAnalysisState.Ready -> st.imageUri
+        else -> null
+    }
+    val pickedThumb by rememberUriImage(activeUri, target = 256)
+
+    val ready = analysis as? KagamiAnalysisState.Ready
+    val baselinePrompt = remember(ready?.imageUri) { draft.prompt }
+    var enabledBuckets by remember(ready?.imageUri) { mutableStateOf(KagamiTagger.DEFAULT_5_BUCKETS) }
+    var stateFilter by remember(ready?.imageUri) { mutableStateOf("all") }
+    var dragThreshold by remember(threshold) { mutableFloatStateOf(threshold.coerceIn(0.01f, 0.95f)) }
+
+    val groups = remember(ready?.tags, threshold) {
+        if (ready == null) emptyList() else KagamiTagger.groupByBucket(ready.tags, threshold)
+    }
+    val allGroupIds = remember(groups) { groups.map { it.id }.toSet() }
+    val totalAnalyzed = remember(groups) { groups.sumOf { it.tags.size } }
+    val selectedTags = remember(ready?.tags, threshold, enabledBuckets) {
+        if (ready == null) emptyList() else KagamiTagger.filterByBuckets(ready.tags, threshold, enabledBuckets)
+    }
+    val analyzedNorms = remember(groups) {
+        groups.flatMap { it.tags }.mapTo(HashSet()) { WorkbenchDictionary.canonicalNorm(it.tag) }
+    }
+    val currentOnlyTags = remember(draft.prompt, analyzedNorms) {
+        WorkbenchDictionary.splitPromptTokens(draft.prompt).filter { tok ->
+            WorkbenchDictionary.canonicalNorm(tok.removePrefix("@")) !in analyzedNorms
+        }
+    }
+
+    Column(Modifier.fillMaxSize().testTag("drawerKagami")) {
+        // 상단 고정 영역: 선택한 이미지 썸네일 + 이미지 선택/최근 분석 + 롤백/결정 + threshold + 전체선택/기본5분류
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(colors.surfaceContainerLow)
+                .padding(horizontal = 8.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(64.dp)
+                        .clip(MaterialTheme.shapes.small)
+                        .background(colors.surfaceContainer)
+                        .border(1.dp, if (activeUri != null) colors.primary.copy(alpha = 0.55f) else colors.outlineVariant, MaterialTheme.shapes.small)
+                        .clickable(onClick = openPicker)
+                        .testTag("wdPickedImageThumb"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (pickedThumb != null) {
+                        Image(pickedThumb!!, "분석 이미지", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                    } else {
+                        Text(
+                            if (analysis is KagamiAnalysisState.Running) "…" else "이미지",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                            color = colors.onSurfaceVariant,
+                        )
                     }
                 }
-
-                // 1) 표시 threshold 슬라이더 (워크벤치 0.01 ~ 1.00, 기본 0.22)
-                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                    Text(
-                        "표시 threshold ${"%.2f".format(Locale.ROOT, dragThreshold)}",
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                        color = colors.onSurfaceVariant,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text("${st.elapsedMs}ms", style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp), color = colors.onSurfaceVariant)
-                }
-                Slider(
-                    value = dragThreshold,
-                    onValueChange = { dragThreshold = (it * 100f).roundToInt() / 100f },
-                    onValueChangeFinished = { vm.setKagamiThreshold(dragThreshold.coerceIn(0.01f, 0.95f)) },
-                    valueRange = 0.01f..0.95f,
-                    modifier = Modifier.fillMaxWidth().height(26.dp).testTag("wdThresholdSlider"),
-                )
-
-                // 2) 워크벤치 태그 상태 필터 (전체 / +분석만 / -현재만 / 공통 / *외부) + 검색
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    for ((key, lbl) in listOf("all" to "전체", "added" to "+분석만", "removed" to "-현재만", "common" to "공통", "external" to "*외부")) {
-                        DrawerCategoryChip(
-                            label = lbl,
-                            selected = stateFilter == key,
-                            color = when (key) {
-                                "added" -> addedGreen
-                                "removed" -> removedRed
-                                else -> colors.primary
-                            },
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        OutlinedButton(
+                            onClick = openPicker,
+                            modifier = Modifier.weight(1f).height(30.dp).testTag("drawerPickKagamiImage"),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                         ) {
-                            vm.playSound(UiSound.SELECT)
-                            stateFilter = key
+                            Text("이미지 고르기", maxLines = 1, style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp))
+                        }
+                        if (history.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = { vm.analyzeLatestHistoryWithKagami() },
+                                modifier = Modifier.weight(1f).height(30.dp).testTag("drawerAnalyzeLatest"),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) {
+                                Text("최근 생성", maxLines = 1, style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp))
+                            }
+                        }
+                    }
+                    if (ready != null) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    vm.playSound(UiSound.CANCEL)
+                                    vm.setPrompt(baselinePrompt)
+                                },
+                                enabled = draft.prompt != baselinePrompt,
+                                modifier = Modifier.weight(0.85f).height(30.dp).testTag("wdRollback"),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) {
+                                Text("롤백", maxLines = 1, style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp))
+                            }
+                            Box(
+                                Modifier
+                                    .weight(1.15f)
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selectedTags.isNotEmpty()) colors.primary else colors.surfaceContainerHighest)
+                                    .clickable(enabled = selectedTags.isNotEmpty()) {
+                                        vm.playSound(UiSound.ACTION)
+                                        vm.applyKagamiTags(selectedTags, KagamiApplyMode.REPLACE_ALL)
+                                    }
+                                    .testTag("kagamiReplaceSelected"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "결정 (${selectedTags.size})",
+                                    maxLines = 1,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                    color = if (selectedTags.isNotEmpty()) colors.onPrimary else colors.onSurfaceVariant,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
                         }
                     }
                 }
+            }
+
+            if (ready != null) {
+                // 표시 threshold 슬라이더 (상단 고정)
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                        Text(
+                            "threshold ${"%.2f".format(Locale.ROOT, dragThreshold)}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
+                            color = colors.onSurfaceVariant,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            "${selectedTags.size} / ${totalAnalyzed}개 · ${ready.elapsedMs}ms",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    Slider(
+                        value = dragThreshold,
+                        onValueChange = { dragThreshold = (it * 100f).roundToInt() / 100f },
+                        onValueChangeFinished = { vm.setKagamiThreshold(dragThreshold.coerceIn(0.01f, 0.95f)) },
+                        valueRange = 0.01f..0.95f,
+                        modifier = Modifier.fillMaxWidth().height(24.dp).testTag("wdThresholdSlider"),
+                    )
+                }
+
+                // 전체 선택 + 기본 5분류 (상단 고정 바, 좌우 스크롤 없음)
+                val allChecked = allGroupIds.isNotEmpty() && allGroupIds.all { it in enabledBuckets }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    Arrangement.spacedBy(4.dp),
+                    Alignment.CenterVertically,
+                ) {
+                    DrawerCategoryChip(
+                        label = if (allChecked) "☑ 전체" else "☐ 전체",
+                        selected = allChecked,
+                        color = colors.primary,
+                    ) {
+                        vm.playSound(if (allChecked) UiSound.CANCEL else UiSound.SELECT)
+                        enabledBuckets = if (allChecked) emptySet() else allGroupIds
+                    }
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (enabledBuckets == KagamiTagger.DEFAULT_5_BUCKETS) colors.primaryContainer else Color.Transparent)
+                            .border(1.dp, if (enabledBuckets == KagamiTagger.DEFAULT_5_BUCKETS) colors.primary else colors.outlineVariant, RoundedCornerShape(999.dp))
+                            .clickable {
+                                vm.playSound(UiSound.SELECT)
+                                enabledBuckets = KagamiTagger.DEFAULT_5_BUCKETS
+                            }
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                            .testTag("wdDefault5Categories"),
+                    ) {
+                        Text(
+                            "기본 5분류",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                            color = if (enabledBuckets == KagamiTagger.DEFAULT_5_BUCKETS) colors.primary else colors.onSurfaceVariant,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                // 상태 필터 (전체 / +분석 / -현재 / 공통 / *외부 — 좌우 스크롤 없이 1줄 고정 배치)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    for ((key, lbl) in listOf("all" to "모두", "added" to "+분석", "removed" to "-현재", "common" to "공통", "external" to "*외부")) {
+                        val on = stateFilter == key
+                        val chipColor = when (key) {
+                            "added" -> addedGreen
+                            "removed" -> removedRed
+                            else -> colors.primary
+                        }
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (on) chipColor.copy(alpha = 0.18f) else Color.Transparent)
+                                .border(1.dp, if (on) chipColor else colors.outlineVariant, RoundedCornerShape(6.dp))
+                                .clickable {
+                                    vm.playSound(UiSound.SELECT)
+                                    stateFilter = key
+                                }
+                                .padding(vertical = 3.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                lbl,
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.5.sp),
+                                color = if (on) chipColor else colors.onSurfaceVariant,
+                                fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = colors.outlineVariant)
+
+        // 하단 스크롤 영역: 카테고리 체크 칩 + 분석 태그 목록만 스크롤
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            when (val st = analysis) {
+                KagamiAnalysisState.Idle -> Text(
+                    "분석할 이미지를 고르면 워크벤치 15개 카테고리(기본 5분류)로 자동 분류해 원하는 분류만 반영할 수 있습니다.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+                is KagamiAnalysisState.Running -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Text("태그 분석 중...", style = MaterialTheme.typography.bodySmall)
+                }
+                is KagamiAnalysisState.Failed -> Text(st.message, style = MaterialTheme.typography.bodySmall, color = colors.error)
+                is KagamiAnalysisState.Ready -> {
+                    // 워크벤치 15개 카테고리 체크 칩
+                    if (groups.isNotEmpty()) {
+                        FlowRow(
+                            Modifier.fillMaxWidth().testTag("kagamiBucketChips"),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            for (g in groups) {
+                                val checked = g.id in enabledBuckets
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(if (checked) colors.primaryContainer else colors.surfaceContainerLowest)
+                                        .border(1.dp, if (checked) colors.primary else colors.outlineVariant, RoundedCornerShape(7.dp))
+                                        .clickable {
+                                            vm.playSound(if (checked) UiSound.CANCEL else UiSound.SELECT)
+                                            enabledBuckets = if (checked) enabledBuckets - g.id else enabledBuckets + g.id
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                                        .testTag("kagamiBucket:${g.id}"),
+                                ) {
+                                    Text(
+                                        "${if (checked) "☑ " else "☐ "}${g.label} ${g.tags.size}",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.5.sp),
+                                        color = if (checked) colors.primary else colors.onSurfaceVariant,
+                                        fontWeight = if (checked) FontWeight.Bold else FontWeight.Normal,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (stateFilter == "removed") {
+                        if (currentOnlyTags.isEmpty()) {
+                            Text("현재 프롬프트에만 있는 태그가 없습니다.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        } else {
+                            Text("현재 태그에만 있음 (${currentOnlyTags.size}) · 탭하면 제거", style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp), color = removedRed, fontWeight = FontWeight.Bold)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                for (tok in currentOnlyTags) {
+                                    Box(
+                                        Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(removedRed.copy(alpha = 0.14f))
+                                            .border(1.dp, removedRed.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                                            .clickable { vm.toggleRawPromptTag(tok) }
+                                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                                    ) {
+                                        Text("-$tok", style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp), color = removedRed, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (g in groups) {
+                            val visibleInGroup = g.tags.filter { t ->
+                                val norm = WorkbenchDictionary.canonicalNorm(t.tag)
+                                val inPrompt = norm in presentNorms
+                                when (stateFilter) {
+                                    "added" -> !inPrompt
+                                    "common" -> inPrompt
+                                    "external" -> !t.inDictionary
+                                    else -> true
+                                }
+                            }
+                            if (visibleInGroup.isEmpty()) continue
+                            val checked = g.id in enabledBuckets
+                            Column(Modifier.fillMaxWidth().padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                                    Text(
+                                        "${if (checked) "☑" else "☐"} ${g.label} (${visibleInGroup.size})",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                        color = if (checked) colors.primary else colors.onSurfaceVariant,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.clickable {
+                                            vm.playSound(if (checked) UiSound.CANCEL else UiSound.SELECT)
+                                            enabledBuckets = if (checked) enabledBuckets - g.id else enabledBuckets + g.id
+                                        },
+                                    )
+                                    Text(
+                                        "+ 이 분류만",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                        color = colors.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                vm.playSound(UiSound.SELECT)
+                                                vm.applyKagamiTags(g.tags, KagamiApplyMode.ADD_ALL)
+                                            }
+                                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                                            .testTag("kagamiInjectBucket:${g.id}"),
+                                    )
+                                }
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    for (t in visibleInGroup) {
+                                        val inPrompt = WorkbenchDictionary.canonicalNorm(t.tag) in presentNorms
+                                        val extPrefix = if (!t.inDictionary) "*" else ""
+                                        val baseLabel = if (translateTags && t.korLabel.isNotBlank()) t.korLabel else t.tag
+                                        val chipColor = if (inPrompt) colors.primary else addedGreen
+                                        Box(
+                                            Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (inPrompt) colors.primaryContainer else if (checked) addedGreen.copy(alpha = 0.13f) else colors.surfaceContainer)
+                                                .border(
+                                                    1.dp,
+                                                    if (inPrompt) colors.primary else if (checked) addedGreen.copy(alpha = 0.55f) else colors.outlineVariant.copy(alpha = 0.5f),
+                                                    RoundedCornerShape(6.dp),
+                                                )
+                                                .clickable { vm.toggleRawPromptTag(t.tag) }
+                                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                                        ) {
+                                            Text(
+                                                "$extPrefix$baseLabel ${(t.score * 100).toInt()}%",
+                                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                                color = if (checked || inPrompt) chipColor else colors.onSurfaceVariant,
+                                                fontWeight = if (inPrompt) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+            }
+        }
+    }
+}
+
+/** 좌측 서랍 전용 샘플 탭: 워크벤치 기본제공 와일드카드 142종을 샘플 프롬프트로 탐색·적용·추가한다. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DrawerSamplesContent(
+    vm: MainViewModel,
+    dict: WorkbenchDictionary?,
+    translateTags: Boolean,
+) {
+    val colors = MaterialTheme.colorScheme
+    val samples by vm.samplePrompts.collectAsStateWithLifecycle()
+    val listState = rememberLazyListState()
+    var sampleQuery by rememberSaveable { mutableStateOf("") }
+    var debouncedQuery by remember { mutableStateOf("") }
+    var selectedCategory by rememberSaveable { mutableStateOf(SamplePrompt.CAT_ALL) }
+
+    LaunchedEffect(Unit) { vm.ensureSamplesLoaded() }
+    LaunchedEffect(sampleQuery) {
+        if (sampleQuery.isBlank()) {
+            debouncedQuery = ""
+        } else {
+            delay(110L)
+            debouncedQuery = sampleQuery
+        }
+    }
+
+    val counts = remember(samples) {
+        buildMap {
+            put(SamplePrompt.CAT_ALL, samples.size)
+            for (s in samples) put(s.categoryKey, (get(s.categoryKey) ?: 0) + 1)
+        }
+    }
+
+    val filtered = remember(samples, selectedCategory, debouncedQuery, dict) {
+        val q = debouncedQuery.trim().lowercase()
+        samples.filter { s ->
+            val catOk = q.isNotEmpty() || selectedCategory == SamplePrompt.CAT_ALL || s.categoryKey == selectedCategory
+            if (!catOk) return@filter false
+            if (q.isEmpty()) return@filter true
+            s.name.lowercase().contains(q) ||
+                s.hashtags.any { it.lowercase().contains(q) } ||
+                s.tags.any { t ->
+                    t.lowercase().contains(q) || (dict?.find(t)?.korLabel?.lowercase()?.contains(q) == true)
+                }
+        }
+    }
+
+    LaunchedEffect(selectedCategory, debouncedQuery) {
+        listState.scrollToItem(0)
+    }
+
+    Column(Modifier.fillMaxSize().testTag("drawerSamples")) {
+        // 상단 고정 영역: 검색 + 랜덤 + 2줄 카테고리 필터(기본제공: 전체/SFW/Sensual/NSFW/Extreme + 스타일: 복장/인도어/아웃도어/LIGHT)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(colors.surfaceContainerLow)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 OutlinedTextField(
-                    value = wdQuery,
-                    onValueChange = { wdQuery = it },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 38.dp).testTag("wdTagSearch"),
-                    placeholder = { Text("분석 태그 검색", style = MaterialTheme.typography.bodySmall) },
+                    value = sampleQuery,
+                    onValueChange = { sampleQuery = it },
+                    modifier = Modifier.weight(1f).heightIn(min = 38.dp).testTag("sampleSearch"),
+                    placeholder = { Text("샘플 이름 · 태그 검색", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_search), null, Modifier.size(15.dp), tint = colors.onSurfaceVariant) },
+                    trailingIcon = if (sampleQuery.isNotEmpty()) {
+                        {
+                            IconButton(
+                                onClick = {
+                                    vm.playSound(UiSound.CANCEL)
+                                    sampleQuery = ""
+                                },
+                                modifier = Modifier.size(28.dp),
+                            ) {
+                                Icon(painterResource(R.drawable.ic_close), "검색어 지우기", Modifier.size(14.dp), tint = colors.error)
+                            }
+                        }
+                    } else null,
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodySmall,
                     shape = MaterialTheme.shapes.small,
                     colors = fieldColors(),
                 )
-
-                // 3) 워크벤치 선택 툴바: 전체 선택 + 기본 5분류 + 선택/전체 카운터
-                val allChecked = allGroupIds.isNotEmpty() && allGroupIds.all { it in enabledBuckets }
-                Row(
-                    Modifier.fillMaxWidth(),
-                    Arrangement.SpaceBetween,
-                    Alignment.CenterVertically,
+                Box(
+                    Modifier
+                        .height(38.dp)
+                        .clip(MaterialTheme.shapes.small)
+                        .background(colors.primaryContainer)
+                        .border(1.dp, colors.primary.copy(alpha = 0.6f), MaterialTheme.shapes.small)
+                        .clickable(enabled = filtered.isNotEmpty()) {
+                            val pick = filtered.randomOrNull() ?: return@clickable
+                            vm.applySamplePrompt(pick, replace = true)
+                        }
+                        .padding(horizontal = 9.dp)
+                        .testTag("sampleRandomBtn"),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        DrawerCategoryChip(
-                            label = if (allChecked) "☑ 전체 선택" else "☐ 전체 선택",
-                            selected = allChecked,
-                            color = colors.primary,
-                        ) {
-                            vm.playSound(if (allChecked) UiSound.CANCEL else UiSound.SELECT)
-                            enabledBuckets = if (allChecked) emptySet() else allGroupIds
-                        }
-                        Box(
-                            Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(if (enabledBuckets == KagamiTagger.DEFAULT_5_BUCKETS) colors.primaryContainer else Color.Transparent)
-                                .border(1.dp, if (enabledBuckets == KagamiTagger.DEFAULT_5_BUCKETS) colors.primary else colors.outlineVariant, RoundedCornerShape(999.dp))
-                                .clickable {
-                                    vm.playSound(UiSound.SELECT)
-                                    enabledBuckets = KagamiTagger.DEFAULT_5_BUCKETS
-                                }
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                                .testTag("wdDefault5Categories"),
-                        ) {
-                            Text(
-                                "기본 5분류",
-                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
-                                color = if (enabledBuckets == KagamiTagger.DEFAULT_5_BUCKETS) colors.primary else colors.onSurfaceVariant,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                    }
                     Text(
-                        "${selectedTags.size} / ${totalAnalyzed}개",
+                        "◇ 랜덤",
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
-                        color = colors.onSurfaceVariant,
-                        fontWeight = FontWeight.SemiBold,
+                        color = colors.primary,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
                     )
                 }
+            }
 
-                // 4) 워크벤치 15개 카테고리 체크 칩
-                if (groups.isNotEmpty()) {
-                    FlowRow(
-                        Modifier.fillMaxWidth().testTag("kagamiBucketChips"),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+            // 좌우 스크롤 없는 1줄 고정 카테고리 바 (전체 / SFW / Sensual / NSFW / Extreme)
+            val catTabs = listOf(
+                SamplePrompt.CAT_ALL to "전체",
+                SamplePrompt.CAT_SFW to "SFW",
+                SamplePrompt.CAT_SENSUAL to "Sensual",
+                SamplePrompt.CAT_NSFW to "NSFW",
+                SamplePrompt.CAT_EXTREME to "Extreme",
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                for ((key, lbl) in catTabs) {
+                    val on = selectedCategory == key && debouncedQuery.isBlank()
+                    val cnt = counts[key] ?: 0
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (on) colors.primaryContainer else Color.Transparent)
+                            .border(1.dp, if (on) colors.primary else colors.outlineVariant, RoundedCornerShape(6.dp))
+                            .clickable {
+                                vm.playSound(UiSound.SELECT)
+                                selectedCategory = key
+                            }
+                            .padding(vertical = 4.dp)
+                            .testTag("sampleCat:$key"),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        for (g in groups) {
-                            val checked = g.id in enabledBuckets
-                            Box(
-                                Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (checked) colors.primaryContainer else colors.surfaceContainerLowest)
-                                    .border(1.dp, if (checked) colors.primary else colors.outlineVariant, RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        vm.playSound(if (checked) UiSound.CANCEL else UiSound.SELECT)
-                                        enabledBuckets = if (checked) enabledBuckets - g.id else enabledBuckets + g.id
-                                    }
-                                    .padding(horizontal = 7.dp, vertical = 4.dp)
-                                    .testTag("kagamiBucket:${g.id}"),
+                        Text(
+                            "$lbl $cnt",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 8.5.sp),
+                            color = if (on) colors.primary else colors.onSurfaceVariant,
+                            fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Clip,
+                        )
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = colors.outlineVariant)
+
+        if (samples.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            }
+        } else if (filtered.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth().padding(16.dp), Alignment.Center) {
+                Text("일치하는 샘플 프롬프트가 없습니다.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp).testTag("sampleList"),
+                state = listState,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                item { Spacer(Modifier.height(2.dp)) }
+                items(filtered, key = { it.id }) { sample ->
+                    val badgeColor = when (sample.categoryKey) {
+                        SamplePrompt.CAT_SENSUAL -> Color(0xFFDB2777)
+                        SamplePrompt.CAT_NSFW -> Color(0xFFEA580C)
+                        SamplePrompt.CAT_EXTREME -> Color(0xFFDC2626)
+                        else -> colors.primary
+                    }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.small)
+                            .background(colors.surfaceContainerLowest)
+                            .border(1.dp, colors.outlineVariant, MaterialTheme.shapes.small)
+                            .padding(8.dp)
+                            .testTag("sampleItem:${sample.id}"),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            Arrangement.SpaceBetween,
+                            Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(badgeColor.copy(alpha = 0.14f))
+                                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                                ) {
+                                    Text(
+                                        sample.categoryLabel,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 8.5.sp),
+                                        color = badgeColor,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
                                 Text(
-                                    "${if (checked) "☑ " else "☐ "}${g.label} ${g.tags.size}",
-                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
-                                    color = if (checked) colors.primary else colors.onSurfaceVariant,
-                                    fontWeight = if (checked) FontWeight.Bold else FontWeight.Normal,
+                                    sample.name,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                                    fontWeight = FontWeight.Bold,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                        }
-                    }
-                }
-
-                // 5) 워크벤치 액션 바: 롤백 · 선택 추가 · 결정(교체)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            vm.playSound(UiSound.CANCEL)
-                            vm.setPrompt(baselinePrompt)
-                        },
-                        enabled = draft.prompt != baselinePrompt,
-                        modifier = Modifier.testTag("wdRollback"),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp),
-                    ) {
-                        Text("롤백", maxLines = 1, style = MaterialTheme.typography.bodySmall)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            vm.playSound(UiSound.ACTION)
-                            vm.applyKagamiTags(selectedTags, KagamiApplyMode.ADD_ALL)
-                        },
-                        enabled = selectedTags.isNotEmpty(),
-                        modifier = Modifier.weight(1f).testTag("kagamiAddSelected"),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp),
-                    ) {
-                        Text("선택 추가 (${selectedTags.size})", maxLines = 1, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            vm.playSound(UiSound.ACTION)
-                            vm.applyKagamiTags(selectedTags, KagamiApplyMode.REPLACE_ALL)
-                        },
-                        enabled = selectedTags.isNotEmpty(),
-                        modifier = Modifier.weight(0.85f).testTag("kagamiReplaceSelected"),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp),
-                    ) {
-                        Text("결정(교체)", maxLines = 1, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                val qLower = wdQuery.trim().lowercase()
-                // '-현재만' 필터이거나 전체 보기에서 현재 프롬프트에만 있는 태그 표시
-                if (stateFilter == "removed") {
-                    val shownCurrentOnly = currentOnlyTags.filter { qLower.isEmpty() || it.lowercase().contains(qLower) }
-                    if (shownCurrentOnly.isEmpty()) {
-                        Text("현재 프롬프트에만 있는 태그가 없습니다.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                    } else {
-                        Text("현재 태그에만 있음 (${shownCurrentOnly.size}) · 탭하면 제거", style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp), color = removedRed, fontWeight = FontWeight.Bold)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            for (tok in shownCurrentOnly) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Box(
                                     Modifier
                                         .clip(RoundedCornerShape(6.dp))
-                                        .background(removedRed.copy(alpha = 0.14f))
-                                        .border(1.dp, removedRed.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
-                                        .clickable { vm.toggleRawPromptTag(tok) }
-                                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                                        .border(1.dp, colors.outlineVariant, RoundedCornerShape(6.dp))
+                                        .clickable { vm.applySamplePrompt(sample, replace = false) }
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                        .testTag("sampleAdd:${sample.id}"),
                                 ) {
-                                    Text("-$tok", style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp), color = removedRed, fontWeight = FontWeight.SemiBold)
+                                    Text("+ 추가", style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp), color = colors.onSurface, fontWeight = FontWeight.Medium)
+                                }
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(colors.primaryContainer)
+                                        .border(1.dp, colors.primary.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                                        .clickable { vm.applySamplePrompt(sample, replace = true) }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        .testTag("sampleApply:${sample.id}"),
+                                ) {
+                                    Text("적용", style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp), color = colors.primary, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
-                    }
-                } else {
-                    // 6) 카테고리별 태그 목록 (초록=+분석만, 파랑=공통, *=외부 사전)
-                    for (g in groups) {
-                        val visibleInGroup = g.tags.filter { t ->
-                            val norm = WorkbenchDictionary.canonicalNorm(t.tag)
-                            val inPrompt = norm in presentNorms
-                            val matchState = when (stateFilter) {
-                                "added" -> !inPrompt
-                                "common" -> inPrompt
-                                "external" -> !t.inDictionary
-                                else -> true
-                            }
-                            val matchQuery = qLower.isEmpty() ||
-                                t.tag.lowercase().contains(qLower) ||
-                                t.korLabel.lowercase().contains(qLower)
-                            matchState && matchQuery
-                        }
-                        if (visibleInGroup.isEmpty()) continue
-                        val checked = g.id in enabledBuckets
-                        Column(Modifier.fillMaxWidth().padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                                Text(
-                                    "${if (checked) "☑" else "☐"} ${g.label} (${visibleInGroup.size})",
-                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                                    color = if (checked) colors.primary else colors.onSurfaceVariant,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.clickable {
-                                        vm.playSound(if (checked) UiSound.CANCEL else UiSound.SELECT)
-                                        enabledBuckets = if (checked) enabledBuckets - g.id else enabledBuckets + g.id
-                                    },
-                                )
-                                Text(
-                                    "+ 이 분류만",
-                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
-                                    color = colors.primary,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            vm.playSound(UiSound.SELECT)
-                                            vm.applyKagamiTags(g.tags, KagamiApplyMode.ADD_ALL)
-                                        }
-                                        .padding(horizontal = 5.dp, vertical = 2.dp)
-                                        .testTag("kagamiInjectBucket:${g.id}"),
-                                )
-                            }
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                for (t in visibleInGroup) {
-                                    val inPrompt = WorkbenchDictionary.canonicalNorm(t.tag) in presentNorms
-                                    val extPrefix = if (!t.inDictionary) "*" else ""
-                                    val baseLabel = if (translateTags && t.korLabel.isNotBlank()) t.korLabel else t.tag
-                                    val chipColor = if (inPrompt) colors.primary else addedGreen
-                                    Box(
-                                        Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (inPrompt) colors.primaryContainer else if (checked) addedGreen.copy(alpha = 0.13f) else colors.surfaceContainer)
-                                            .border(
-                                                1.dp,
-                                                if (inPrompt) colors.primary else if (checked) addedGreen.copy(alpha = 0.55f) else colors.outlineVariant.copy(alpha = 0.5f),
-                                                RoundedCornerShape(6.dp),
-                                            )
-                                            .clickable { vm.toggleRawPromptTag(t.tag) }
-                                            .padding(horizontal = 6.dp, vertical = 3.dp),
-                                    ) {
-                                        Text(
-                                            "$extPrefix$baseLabel ${(t.score * 100).toInt()}%",
-                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
-                                            color = if (checked || inPrompt) chipColor else colors.onSurfaceVariant,
-                                            fontWeight = if (inPrompt) FontWeight.Bold else FontWeight.Medium,
-                                            maxLines = 1,
-                                        )
-                                    }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            for (tag in sample.tags) {
+                                val shown = if (translateTags) dict?.find(tag)?.displayLabel ?: tag else tag
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(colors.surfaceContainer)
+                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        shown,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.sp),
+                                        color = colors.onSurfaceVariant,
+                                        maxLines = 1,
+                                    )
                                 }
                             }
                         }
                     }
                 }
+                item { Spacer(Modifier.height(10.dp)) }
             }
         }
     }
@@ -1179,6 +1549,7 @@ private fun DrawerCharacterContent(
         }
     }
     LaunchedEffect(charQuery) {
+        if (charQuery.isNotBlank()) delay(120L)
         searchTags = vm.searchCharacters(charQuery, limit = 80)
         listState.scrollToItem(0)
     }
@@ -1518,114 +1889,136 @@ private fun DrawerReferencesContent(
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(10.dp)
             .testTag("drawerReferences"),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("참조 그림 (SnapRef)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                Text("${modes.size} / ${caps.maxReferences}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-            }
-            if (draft.references.isNotEmpty()) {
-                Box(
-                    Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .border(1.dp, colors.error.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
-                        .clickable { vm.clearAllReferences() }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                        .testTag("clearAllReferences"),
-                ) {
-                    Text("전체 해제", style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp), color = colors.error, fontWeight = FontWeight.SemiBold)
-                }
-            }
-        }
-
-        // 워크벤치 SnapRef Fidelity 슬라이더 (0.00 ~ 1.00, 기본 1.00)
+        // 상단 고정 영역: 헤더(전체 해제) + 컴팩트 두 캐릭터 토글 + Fidelity 슬라이더
         Column(
             Modifier
                 .fillMaxWidth()
-                .clip(MaterialTheme.shapes.small)
-                .background(colors.surfaceContainerLowest)
-                .border(1.dp, colors.outlineVariant, MaterialTheme.shapes.small)
+                .background(colors.surfaceContainerLow)
                 .padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                Text("Fidelity (원본 충실도)", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (shownFidelity != 1.0f) {
-                        Text(
-                            "기본(1.00)",
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
-                            color = colors.primary,
-                            modifier = Modifier.clickable {
-                                vm.playSound(UiSound.SELECT)
-                                dragFidelity = 1.0f
-                                vm.setRefFidelity(1.0f)
-                            },
-                        )
+                    Text("참조 그림 (SnapRef)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text("${modes.size} / ${caps.maxReferences}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
+                if (draft.references.isNotEmpty()) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .border(1.dp, colors.error.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                            .clickable { vm.clearAllReferences() }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                            .testTag("clearAllReferences"),
+                    ) {
+                        Text("전체 해제", style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp), color = colors.error, fontWeight = FontWeight.SemiBold)
                     }
-                    Text(
-                        "%.2f".format(Locale.ROOT, shownFidelity),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.primary,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.testTag("snapRefFidelityValue"),
+                }
+            }
+
+            if (caps.twoCharacters != null && modes.any { it.character }) {
+                val problem = MainViewModel.tooManyCharacters(draft, caps)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .background(colors.surfaceContainerLowest)
+                        .border(1.dp, if (problem != null) colors.error else colors.outlineVariant, MaterialTheme.shapes.small)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    Arrangement.SpaceBetween,
+                    Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("두 캐릭터 (Two Characters)", style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp), fontWeight = FontWeight.SemiBold)
+                        if (problem != null) {
+                            Text(problem, style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.5.sp), color = colors.error, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Switch(
+                        checked = draft.twoCharacters,
+                        onCheckedChange = vm::setTwoCharacters,
+                        modifier = Modifier
+                            .scale(0.78f)
+                            .height(28.dp)
+                            .testTag("two")
+                            .semantics { contentDescription = "두 캐릭터 켜기" },
                     )
                 }
             }
-            Slider(
-                value = dragFidelity,
-                onValueChange = { dragFidelity = it },
-                onValueChangeFinished = {
-                    val v = ((dragFidelity * 20f).roundToInt() / 20f).coerceIn(0f, 1f)
-                    dragFidelity = v
-                    vm.setRefFidelity(v)
-                },
-                valueRange = 0f..1f,
-                steps = 19,
-                modifier = Modifier.fillMaxWidth().height(28.dp).testTag("snapRefFidelitySlider"),
-            )
-            Text(
-                "1.00 원본 디테일 고정 · 0.50~0.75 의상/표정 변경 자유도↑",
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.5.sp),
-                color = colors.onSurfaceVariant,
-            )
-        }
 
-        for (slot in 0 until visibleSlots) {
-            DrawerReferenceCard(
-                vm = vm,
-                caps = caps,
-                slot = slot,
-                reference = draft.references.getOrNull(slot),
-                hasHistory = history.isNotEmpty(),
-            )
-        }
-        if (caps.twoCharacters != null && modes.any { it.character }) {
-            val problem = MainViewModel.tooManyCharacters(draft, caps)
-            Row(
+            // 워크벤치 SnapRef Fidelity 슬라이더 (상단 고정, 0.00 ~ 1.00, 기본 1.00)
+            Column(
                 Modifier
                     .fillMaxWidth()
                     .clip(MaterialTheme.shapes.small)
                     .background(colors.surfaceContainerLowest)
-                    .border(1.dp, if (problem != null) colors.error else colors.outlineVariant, MaterialTheme.shapes.small)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                Arrangement.SpaceBetween,
-                Alignment.CenterVertically,
+                    .border(1.dp, colors.outlineVariant, MaterialTheme.shapes.small)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text("두 캐릭터 (Two Characters)", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                    if (problem != null) {
-                        Text(problem, style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp), color = colors.error, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                    Text("Fidelity (충실도)", style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp), fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (shownFidelity != 1.0f) {
+                            Text(
+                                "기본(1.00)",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.5.sp),
+                                color = colors.primary,
+                                modifier = Modifier.clickable {
+                                    vm.playSound(UiSound.SELECT)
+                                    dragFidelity = 1.0f
+                                    vm.setRefFidelity(1.0f)
+                                },
+                            )
+                        }
+                        Text(
+                            "%.2f".format(Locale.ROOT, shownFidelity),
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                            color = colors.primary,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.testTag("snapRefFidelityValue"),
+                        )
                     }
                 }
-                Switch(draft.twoCharacters, vm::setTwoCharacters, Modifier.testTag("two").semantics { contentDescription = "두 캐릭터 켜기" })
+                Slider(
+                    value = dragFidelity,
+                    onValueChange = { dragFidelity = it },
+                    onValueChangeFinished = {
+                        val v = ((dragFidelity * 20f).roundToInt() / 20f).coerceIn(0f, 1f)
+                        dragFidelity = v
+                        vm.setRefFidelity(v)
+                    },
+                    valueRange = 0f..1f,
+                    steps = 19,
+                    modifier = Modifier.fillMaxWidth().height(24.dp).testTag("snapRefFidelitySlider"),
+                )
             }
         }
-        Spacer(Modifier.height(12.dp))
+
+        HorizontalDivider(color = colors.outlineVariant)
+
+        // 하단 가변 스크롤 영역: 개별 레퍼런스 이미지 카드
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            for (slot in 0 until visibleSlots) {
+                DrawerReferenceCard(
+                    vm = vm,
+                    caps = caps,
+                    slot = slot,
+                    reference = draft.references.getOrNull(slot),
+                    hasHistory = history.isNotEmpty(),
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+        }
     }
 }
 

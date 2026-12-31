@@ -550,7 +550,7 @@ class AppInputTest : AppTest() {
     private fun modes() = app.drafts.load().references.map { it.mode }
     private fun setTwo() {
         openReferencesTab()
-        compose.onNodeWithTag("two").performScrollTo().performClick()
+        compose.onNodeWithTag("two").performClick()
         settle()
     }
 

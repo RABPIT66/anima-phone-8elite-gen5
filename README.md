@@ -1,4 +1,4 @@
-# Anima Phone — Snapdragon 8 Elite Gen 5 Fork (`anima-phone-8elite-gen5`)
+# Anima Elite v1.0.0 — Snapdragon 8 Elite Gen 5 Fork (`anima-phone-8elite-gen5`)
 
 [joykst96/anima-phone](https://github.com/joykst96/anima-phone)을 **Snapdragon 8 Elite Gen 5 (SM8850 / Hexagon HTP v81)** 기기용으로 포크·개선한 안드로이드 온디바이스 AI 이미지 생성 앱입니다.
 

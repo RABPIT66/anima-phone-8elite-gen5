@@ -171,8 +171,9 @@ class WorkbenchFlowTest : AppTest() {
         generateToEnd()
         waitFor("최근 썸네일 스트립") { showsTag("recentThumbStrip") && showsTag("recentThumb:0") }
         assertTrue("하단 시드 표기", showsTag("seedFooter"))
-        waitFor("아이콘 오버레이 바") { showsTag("resultOverlayBar") }
-        assertTrue(showsTag("overlaySave") && !showsTag("overlayShare"))
+        waitFor("Depth 토글 오버레이") { showsTag("canvasModeDepth") }
+        assertFalse("메인 캔버스에서 저장 버튼 제거됨", showsTag("overlaySave"))
+        assertFalse("메인 캔버스에서 공유 버튼 제거됨", showsTag("overlayShare"))
         assertFalse("소요 시간·페이지 배지는 제거됐다", showsTag("canvasInfoBadge"))
         assertFalse("우측 상단 핀 버튼은 제거됐다", showsTag("overlayFixSeed"))
         // 하단 시드 1회 탭 → 시드 고정(빨강), 2회 탭 → 시드 고정 해제(랜덤) 토글
@@ -203,10 +204,11 @@ class WorkbenchFlowTest : AppTest() {
         compose.onNodeWithTag("result").performClick()
         settle(300)
         assertFalse("이미지 탭으로 상세창을 열지 않는다", showsTag("detail"))
-        assertFalse("이미지 탭으로 오버레이가 숨겨진다", showsTag("resultOverlayBar"))
+        assertFalse("메인 캔버스에는 저장 버튼을 두지 않는다", showsTag("overlaySave"))
+        assertFalse("이미지 탭으로 오버레이가 숨겨진다", showsTag("canvasModeDepth"))
         compose.onNodeWithTag("result").performClick()
         settle(300)
-        assertTrue("다시 탭하면 오버레이가 나타난다", showsTag("resultOverlayBar"))
+        assertTrue("다시 탭하면 오버레이가 나타난다", showsTag("canvasModeDepth"))
     }
 
     @Test fun `단일 통합 설정 시트에서 768급 3단 슬라이더·스텝·비선형 CFG·NegPiP와 시스템 설정을 모두 조절할 수 있다`() {
@@ -215,11 +217,7 @@ class WorkbenchFlowTest : AppTest() {
         settle(50)
         assertEquals(android.util.Size(768, 768), app.drafts.load().size)
         assertTrue(showsTag("stepsSlider"))
-        assertTrue(showsTag("toggleOnePass"))
-        assertFalse("고정밀 1-Pass는 기본 꺼짐", app.settings.onePassHighRes)
-        compose.onNodeWithTag("toggleOnePass").performScrollTo().performClick()
-        settle(50)
-        assertTrue("고정밀 1-Pass 토글 ON", app.settings.onePassHighRes)
+        assertFalse("1-Pass 옵션은 삭제됨", showsTag("toggleOnePass"))
         assertTrue(showsTag("cfgSlider"))
 
         // 같은 시트 안에서 '시스템 · 앱' 탭으로 전환해 NegPiP·무오프로드·키포인트·번역·사운드·확장검색기준·Kagami 설정 조절

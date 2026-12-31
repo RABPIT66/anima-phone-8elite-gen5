@@ -211,6 +211,13 @@ class S26UAndWorkbenchTest {
         assertEquals(0.70f, loadedDraft.refFidelity, 1e-4f)
         assertEquals(1.35f, loadedDraft.references.single().strength, 1e-4f)
 
+        // SE 효과음 볼륨 영속 저장 및 전체 카테고리 검색 검증
+        val settings = app.anima.phone.data.SettingsStore(ctx)
+        settings.soundVolume = 0.45f
+        assertEquals(0.45f, settings.soundVolume, 1e-4f)
+        val globalSearch = dict.search("standing", includeAdvanced = true, categoryId = null)
+        assertTrue("전체 카테고리 검색에서 standing 발견", globalSearch.any { it.tag == "standing" })
+
         val replaced = KagamiTagger.applyToPrompt("old tag", visible, KagamiApplyMode.REPLACE_ALL, dict)
         assertFalse(replaced.contains("old tag"))
         assertTrue(replaced.contains("@some artist"))
@@ -299,13 +306,27 @@ class S26UAndWorkbenchTest {
         val frontGuidance = PoseKeypoints.analyzePrompt("1girl, standing, straight-on, anus", dict, front, emptyMap())
         assertTrue("정면에서 anus는 애널 가림 경고", frontGuidance["anus"]?.missingBodyParts?.contains("애널") == true)
 
-        // 의존성 태그 헬퍼 검증
+        // 의존성 태그 헬퍼 및 '이 설정으로 만들기' 의존성 재병합(collapseImpliedDependencies) 검증
         val dogeza = dict.find("dogeza")!!
         val missing = WorkbenchDictionary.missingDependencies("1girl, dogeza", dogeza)
         assertTrue(missing.contains("kneeling"))
+        val expanded = WorkbenchDictionary.expandEnabledDependencies("1girl, dogeza", dict)
+        assertTrue("생성 직전 의존성 태그 펼쳐짐: $expanded", expanded.contains("kneeling") && expanded.contains("dogeza"))
+        val collapsed = WorkbenchDictionary.collapseImpliedDependencies(expanded, dict)
+        assertFalse("이 설정으로 만들기 시 하위 의존성(kneeling)은 부모(dogeza)로 묶여 파편화되지 않음: $collapsed", collapsed.contains("kneeling"))
+        assertTrue("부모 태그 dogeza와 독립 태그 1girl은 유지: $collapsed", collapsed.contains("dogeza") && collapsed.contains("1girl"))
         val added = WorkbenchDictionary.addDependenciesInPrompt("1girl, dogeza", dogeza.dependencies)
         assertTrue(WorkbenchDictionary.missingDependencies(added, dogeza).isEmpty())
         assertTrue(added.contains("kneeling"))
+
+        // 워크벤치 user_data/wildcards/templates.json 기본제공 샘플 프롬프트(74종) 파싱 검증
+        val sampleJson = File("src/main/assets/sample_prompts.json").readText(Charsets.UTF_8)
+        val samples = app.anima.phone.data.SamplePromptStore.parse(sampleJson)
+        assertEquals(74, samples.size)
+        assertEquals(10, samples.count { it.categoryKey == app.anima.phone.data.SamplePrompt.CAT_SFW })
+        assertEquals(12, samples.count { it.categoryKey == app.anima.phone.data.SamplePrompt.CAT_SENSUAL })
+        assertEquals(42, samples.count { it.categoryKey == app.anima.phone.data.SamplePrompt.CAT_NSFW })
+        assertEquals(10, samples.count { it.categoryKey == app.anima.phone.data.SamplePrompt.CAT_EXTREME })
 
         // 비선형 CFG 단계 (1.0~2.0은 0.1 단위, 2.5~7.0은 0.5 단위) 및 경량 네거티브 검증
         assertEquals(21, app.anima.phone.data.Draft.CFG_STOPS.size)

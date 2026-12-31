@@ -60,9 +60,11 @@ import app.anima.phone.wildcard.WildcardName
 import app.anima.phone.wildcard.Wildcards
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 지금 쓰는 칸의 태그 후보. `${` 안에서는 와카아카 와일드카드의 이름 후보. 칸은 둘이지만 한 번에 하나만 쓰므로 목록도 하나다.
@@ -114,70 +116,63 @@ class TagSuggestions(
             delay(PAUSE_MILLIS)
             val dict = workbench?.peek()
             val storeFound = store.search(query)
-            val storeByPlain = storeFound.associateBy { plain(it.name) }
-            fun wbToTag(wb: WorkbenchTag): Tag =
-                storeByPlain[plain(wb.tag)] ?: Tag(
-                    name = wb.tag,
-                    kind = Tag.Kind.GENERAL,
-                    count = 0,
-                    keywords = listOfNotNull(wb.korLabel.takeIf(String::isNotBlank)),
-                )
-            // 검색창에서는 워크벤치 사전 태그(정확/전방일치 및 사전 등록 태그)를 최우선으로 표기하고,
-            // 이어서 전방일치 Danbooru 태그 → 워크벤치 설명/부분일치 → 나머지 Danbooru 태그 순으로 배치한다.
-            val found = if (allowExactMatch && dict != null) {
-                val qPlain = plain(query)
-                val wbStrong = dict.search(query, includeAdvanced = true, limit = 15, maxRank = 4).map(::wbToTag)
-                val wbBroad = dict.search(query, includeAdvanced = true, limit = 15, maxRank = 6).map(::wbToTag)
-                val storeInWb = storeFound.filter { dict.find(it.name) != null }
-                val storePrefix = storeFound.filter {
-                    plain(it.name).startsWith(qPlain) || it.keywords.any { k -> plain(k).startsWith(qPlain) }
+            val computed = withContext(Dispatchers.Default) {
+                val storeByPlain = storeFound.associateBy { plain(it.name) }
+                fun wbToTag(wb: WorkbenchTag): Tag =
+                    storeByPlain[plain(wb.tag)] ?: Tag(
+                        name = wb.tag,
+                        kind = Tag.Kind.GENERAL,
+                        count = 0,
+                        keywords = listOfNotNull(wb.korLabel.takeIf(String::isNotBlank)),
+                    )
+                // 검색창에서는 워크벤치 사전 태그(정확/전방일치 및 사전 등록 태그)를 최우선으로 표기하고,
+                // 이어서 전방일치 Danbooru 태그 → 워크벤치 설명/부분일치 → 나머지 Danbooru 태그 순으로 배치한다.
+                val found = if (allowExactMatch && dict != null) {
+                    val qPlain = plain(query)
+                    val wbStrong = dict.search(query, includeAdvanced = true, limit = 15, maxRank = 4).map(::wbToTag)
+                    val wbBroad = dict.search(query, includeAdvanced = true, limit = 15, maxRank = 6).map(::wbToTag)
+                    val storeInWb = storeFound.filter { dict.find(it.name) != null }
+                    val storePrefix = storeFound.filter {
+                        plain(it.name).startsWith(qPlain) || it.keywords.any { k -> plain(k).startsWith(qPlain) }
+                    }
+                    val seen = HashSet<String>(wbStrong.size + wbBroad.size + storeFound.size)
+                    val merged = ArrayList<Tag>(wbStrong.size + wbBroad.size + storeFound.size)
+                    for (t in wbStrong) if (seen.add(plain(t.name))) merged.add(t)
+                    for (t in storeInWb) if (seen.add(plain(t.name))) merged.add(t)
+                    for (t in storePrefix) if (seen.add(plain(t.name))) merged.add(t)
+                    for (t in wbBroad) if (seen.add(plain(t.name))) merged.add(t)
+                    for (t in storeFound) if (seen.add(plain(t.name))) merged.add(t)
+                    merged
+                } else {
+                    storeFound
                 }
-                val seen = HashSet<String>(wbStrong.size + wbBroad.size + storeFound.size)
-                val merged = ArrayList<Tag>(wbStrong.size + wbBroad.size + storeFound.size)
-                for (t in wbStrong) if (seen.add(plain(t.name))) merged.add(t)
-                for (t in storeInWb) if (seen.add(plain(t.name))) merged.add(t)
-                for (t in storePrefix) if (seen.add(plain(t.name))) merged.add(t)
-                for (t in wbBroad) if (seen.add(plain(t.name))) merged.add(t)
-                for (t in storeFound) if (seen.add(plain(t.name))) merged.add(t)
-                merged
-            } else {
-                storeFound
-            }
-            // 다 쓴 태그는 더 긴 태그를 찾는 중일 때만 보여 준다. 검색창(allowExactMatch)에서는 정확히 일치해도 바로 추가할 수 있게 유지한다.
-            val complete = !allowExactMatch && found.any { plain(it.name) == plain(query) }
-            val filtered = if (excludeNorms.isEmpty()) found else found.filterNot {
-                WorkbenchDictionary.canonicalNorm(it.name.removePrefix("@")) in excludeNorms
-            }
-            val visible = if (complete && (!typed || filtered.size == 1)) emptyList() else filtered
-            if (visible.isNotEmpty()) {
-                if (dict != null) {
-                    val descMap = HashMap<String, WorkbenchTag>()
+                // 다 쓴 태그는 더 긴 태그를 찾는 중일 때만 보여 준다. 검색창(allowExactMatch)에서는 정확히 일치해도 바로 추가할 수 있게 유지한다.
+                val complete = !allowExactMatch && found.any { plain(it.name) == plain(query) }
+                val filtered = if (excludeNorms.isEmpty()) found else found.filterNot {
+                    WorkbenchDictionary.canonicalNorm(it.name.removePrefix("@")) in excludeNorms
+                }
+                val visible = if (complete && (!typed || filtered.size == 1)) emptyList() else filtered
+                val descMap = HashMap<String, WorkbenchTag>()
+                val estMap = HashMap<String, CandidateEstimate>()
+                if (visible.isNotEmpty() && dict != null) {
                     for (t in visible) {
                         dict.find(t.name)?.let { descMap[t.name] = it }
                     }
-                    descriptions = descMap
                     val cov = if (showCovariance()) covariance?.peek() else null
                     if (cov != null && descMap.isNotEmpty()) {
                         val seeds = WorkbenchDictionary.parseNormalizedTags(currentPrompt())
-                        val estMap = HashMap<String, CandidateEstimate>()
                         for (t in visible) {
                             if (t.name in descMap) {
                                 cov.estimateForTag(t.name, seeds, dict)?.let { estMap[t.name] = it }
                             }
                         }
-                        estimates = estMap
-                    } else {
-                        estimates = emptyMap()
                     }
-                } else {
-                    descriptions = emptyMap()
-                    estimates = emptyMap()
                 }
-            } else {
-                descriptions = emptyMap()
-                estimates = emptyMap()
+                Triple(visible, descMap as Map<String, WorkbenchTag>, estMap as Map<String, CandidateEstimate>)
             }
-            tags = visible
+            descriptions = computed.second
+            estimates = computed.third
+            tags = computed.first
         }
     }
 

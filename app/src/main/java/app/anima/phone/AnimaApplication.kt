@@ -16,6 +16,7 @@ import app.anima.phone.data.LicenseStore
 import app.anima.phone.data.PoseDepthStore
 import app.anima.phone.data.PoseKeypointStore
 import app.anima.phone.data.ReferenceStore
+import app.anima.phone.data.SamplePromptStore
 import app.anima.phone.data.SettingsStore
 import app.anima.phone.data.TagStore
 import app.anima.phone.data.WorkbenchDictionaryStore
@@ -41,6 +42,7 @@ open class AnimaApplication : Application() {
     val licenses by lazy { LicenseStore(assets) }
     val tags by lazy { TagStore(assets) }
     val workbench by lazy { WorkbenchDictionaryStore(assets) }
+    val samplePrompts by lazy { SamplePromptStore(assets) }
     val covariance by lazy { CovarianceStore(assets) }
     val poseDepth by lazy { PoseDepthStore(assets) }
     val poseKeypoints by lazy { PoseKeypointStore(assets) }

@@ -35,12 +35,14 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -60,6 +62,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.anima.phone.backend.KagamiStore
 import app.anima.phone.wildcard.WildcardList
 import app.anima.phone.wildcard.Wildcards
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
 /** 그림마다 바꾸지 않는 시스템/앱 설정 화면. 통합 설정 시트의 '시스템' 탭에서도 동일하게 재사용한다. */
@@ -84,6 +87,7 @@ fun SystemSettingsContent(vm: MainViewModel, onLicenses: (() -> Unit)? = null) {
     val autoUncensored by vm.autoUncensored.collectAsStateWithLifecycle()
     val autoExpression by vm.autoExpressionEnabled.collectAsStateWithLifecycle()
     val soundEnabled by vm.soundEnabled.collectAsStateWithLifecycle()
+    val soundVolume by vm.soundVolume.collectAsStateWithLifecycle()
     val useNegPip by vm.useNegPip.collectAsStateWithLifecycle()
     val searchExpandThreshold by vm.searchExpandThreshold.collectAsStateWithLifecycle()
     val kagamiEnabled by vm.kagamiEnabled.collectAsStateWithLifecycle()
@@ -111,6 +115,35 @@ fun SystemSettingsContent(vm: MainViewModel, onLicenses: (() -> Unit)? = null) {
     ToggleSettingRow("특정 태그 시 uncensored 자동 포함", autoUncensored, "toggleAutoUncensored", vm::setAutoUncensored)
     ToggleSettingRow("자동 표정 추정 · 적용", autoExpression, "toggleAutoExpression", vm::setAutoExpressionEnabled)
     ToggleSettingRow("버튼 사운드", soundEnabled, "toggleSound", vm::setSoundEnabled)
+    run {
+        var dragVol by remember(soundVolume) { mutableFloatStateOf(soundVolume) }
+        val pct = (dragVol * 100f).roundToInt().coerceIn(0, 100)
+        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                Text(
+                    "SE 효과음 크기",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (soundEnabled) colors.onSurface else colors.onSurfaceVariant,
+                )
+                Text(
+                    if (!soundEnabled || pct == 0) "음소거" else "${pct}%",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (soundEnabled && pct > 0) colors.primary else colors.onSurfaceVariant,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.testTag("soundVolumeValue"),
+                )
+            }
+            Slider(
+                value = dragVol,
+                onValueChange = { dragVol = ((it * 20f).roundToInt() / 20f).coerceIn(0f, 1f) },
+                onValueChangeFinished = { vm.setSoundVolume(dragVol, preview = true) },
+                enabled = soundEnabled,
+                valueRange = 0f..1f,
+                steps = 19,
+                modifier = Modifier.fillMaxWidth().height(32.dp).testTag("soundVolumeSlider"),
+            )
+        }
+    }
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Text("확장 태그(730+) 검색 기준", style = MaterialTheme.typography.bodyMedium)
         Row(

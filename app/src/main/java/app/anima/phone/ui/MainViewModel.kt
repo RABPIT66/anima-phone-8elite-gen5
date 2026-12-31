@@ -38,6 +38,7 @@ import app.anima.phone.data.PoseDepthMatcher
 import app.anima.phone.data.PoseKeypointAnnotation
 import app.anima.phone.data.PromptSource
 import app.anima.phone.data.RecommendationSort
+import app.anima.phone.data.SamplePrompt
 import app.anima.phone.data.Tag
 import app.anima.phone.data.UsedLora
 import app.anima.phone.data.WorkbenchDictionary
@@ -58,6 +59,7 @@ import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -164,12 +166,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val expressionSnapshot = _expressionSnapshot.asStateFlow()
     private var expressionJob: Job? = null
 
-    private val _onePassHighRes = MutableStateFlow(app.settings.onePassHighRes)
-    val onePassHighRes = _onePassHighRes.asStateFlow()
+    private val _samplePrompts = MutableStateFlow<List<SamplePrompt>>(emptyList())
+    val samplePrompts = _samplePrompts.asStateFlow()
 
     private val _soundEnabled = MutableStateFlow(app.settings.soundEnabled)
     val soundEnabled = _soundEnabled.asStateFlow()
-    private val soundPlayer = UiSoundPlayer(app).apply { enabled = app.settings.soundEnabled }
+    private val _soundVolume = MutableStateFlow(app.settings.soundVolume)
+    val soundVolume = _soundVolume.asStateFlow()
+    private val soundPlayer = UiSoundPlayer(app).apply {
+        enabled = app.settings.soundEnabled
+        volume = app.settings.soundVolume
+    }
 
     private val _favoriteCharacters = MutableStateFlow(app.settings.favoriteCharacters)
     val favoriteCharacters = _favoriteCharacters.asStateFlow()
@@ -841,9 +848,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updatePromptTags(removeNorms = remove)
     }
 
-    fun setOnePassHighRes(on: Boolean) {
-        app.settings.onePassHighRes = on
-        _onePassHighRes.value = on
+    fun ensureSamplesLoaded() {
+        if (_samplePrompts.value.isNotEmpty()) return
+        app.samplePrompts.peek()?.let {
+            _samplePrompts.value = it
+            return
+        }
+        viewModelScope.launch {
+            _samplePrompts.value = app.samplePrompts.load()
+        }
+    }
+
+    /** 워크벤치 기본제공 샘플 프롬프트를 적용(교체 또는 추가)한다. */
+    fun applySamplePrompt(sample: SamplePrompt, replace: Boolean) {
+        val dict = _workbenchDict.value ?: app.workbench.peek()
+        if (replace) {
+            _disabledDepParents.value = emptySet()
+            val collapsed = WorkbenchDictionary.collapseImpliedDependencies(sample.promptText, dict)
+            val sorted = dict?.sortPromptByCategory(collapsed, _tagKinds.value) ?: collapsed
+            setPrompt(sorted)
+            playSound(UiSound.ACTION)
+            say("샘플 '${sample.name}' 적용")
+        } else {
+            val existing = WorkbenchDictionary.splitPromptTokens(_draft.value.prompt)
+            val existingNorms = existing.map(WorkbenchDictionary::canonicalNorm).toMutableSet()
+            val merged = existing.toMutableList()
+            for (tag in sample.tags) {
+                val norm = WorkbenchDictionary.canonicalNorm(tag)
+                if (norm.isNotEmpty() && existingNorms.add(norm)) merged.add(tag)
+            }
+            val collapsed = WorkbenchDictionary.collapseImpliedDependencies(merged.joinToString(", "), dict)
+            val sorted = dict?.sortPromptByCategory(collapsed, _tagKinds.value) ?: collapsed
+            setPrompt(sorted)
+            playSound(UiSound.SELECT)
+            say("샘플 '${sample.name}' 추가")
+        }
+    }
+
+    /**
+     * 직접 입력 시도한 문자열에서 모든 사전(워크벤치 769 + Danbooru tags.tsv + WD 12만 분류표 + 표정 사전)에
+     * 존재하지 않는 태그 목록을 반환한다. 주석(#) · 와일드카드({a|b}, ${...}) 문법은 검사에서 제외한다.
+     */
+    suspend fun findUnknownTags(rawText: String): List<String> = withContext(Dispatchers.Default) {
+        val tokens = WorkbenchDictionary.splitPromptTokens(rawText)
+            .filterNot { tok ->
+                tok.startsWith("#") ||
+                    tok.contains("{") ||
+                    tok.contains("}") ||
+                    tok.contains("\${")
+            }
+        if (tokens.isEmpty()) return@withContext emptyList()
+
+        val dict = _workbenchDict.value ?: app.workbench.load()
+        val exprEngine = _expressionEngine.value ?: app.expressionStore.peekEngine()
+        val taxonomy = app.kagami.loadTaxonomy()
+
+        val candidates = ArrayList<Pair<String, String>>() // (rawToken, canonicalNorm)
+        for (tok in tokens) {
+            val stripped = tok.removePrefix("@").trim()
+            val norm = WorkbenchDictionary.canonicalNorm(stripped)
+            if (norm.isEmpty()) continue
+            if (dict?.find(stripped) != null) continue
+            if (norm in taxonomy) continue
+            if (exprEngine != null && (norm in exprEngine.moodSet || norm in exprEngine.eyeSet || norm in exprEngine.mouthSet || norm in exprEngine.allEffectTags)) continue
+            candidates.add(tok to norm)
+        }
+        if (candidates.isEmpty()) return@withContext emptyList()
+
+        val knownInTagsTsv = app.tags.findKinds(candidates.map { it.second }).keys
+        candidates.filter { (_, norm) -> norm !in knownInTagsTsv }.map { it.first }.distinct()
     }
 
     fun setSoundEnabled(on: Boolean) {
@@ -851,6 +924,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _soundEnabled.value = on
         soundPlayer.enabled = on
         if (on) soundPlayer.play(UiSound.SELECT)
+    }
+
+    fun setSoundVolume(vol: Float, preview: Boolean = true) {
+        val clamped = vol.coerceIn(0f, 1f)
+        app.settings.soundVolume = clamped
+        _soundVolume.value = clamped
+        soundPlayer.volume = clamped
+        if (preview && _soundEnabled.value && clamped > 0.01f) {
+            soundPlayer.play(UiSound.SELECT)
+        }
     }
 
     /** 캐릭터 태그 즐겨찾기(★)를 토글한다. */
@@ -1641,7 +1724,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             steps = d.steps,
             cfg = d.cfg,
             useNegPip = _useNegPip.value,
-            onePass = _onePassHighRes.value,
+            onePass = false,
             refFidelity = d.refFidelity,
         )
         return GenJob(request, plan, modesOf(d, caps), loras.map { UsedLora(it.name, it.strength) }, seconds = 0, model.label)
@@ -1776,10 +1859,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val caps = readyCaps()
         val size = Size(entry.width, entry.height).takeIf { it in caps?.sizes.orEmpty() }
         val model = caps?.choices?.find { it.id == entry.info.modelId }
+        val dict = _workbenchDict.value ?: app.workbench.peek()
+        // '이 설정으로 만들기' 시 생성 직전 펼쳐졌던 의존성 태그들이 개별 태그로 파편화되지 않도록 부모 태그(+N)로 다시 묶는다.
+        val rawReused = source?.prompt ?: escape(entry.info.prompt)
+        val restoredPrompt = if (source != null) rawReused else WorkbenchDictionary.collapseImpliedDependencies(rawReused, dict)
+        _disabledDepParents.value = emptySet()
         edit { d ->
             val plans = caps?.plans.orEmpty()
             d.copy(
-                prompt = source?.prompt ?: escape(entry.info.prompt), // 그림에 쓴 글은 다시 펼쳐지지 않게 한다
+                prompt = restoredPrompt, // 그림에 쓴 글은 다시 펼쳐지지 않게 한다
                 negativePrompt = source?.negativePrompt ?: escape(entry.info.negativePrompt), // 안 쓴 결과면 지금 칸을 비운다
                 wildcards = source?.wildcards.orEmpty(),
                 seedFixed = source == null,
@@ -1791,6 +1879,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 steps = entry.info.steps,
                 cfg = entry.info.cfg,
             )
+        }
+        if (source == null && dict == null) {
+            viewModelScope.launch {
+                val loaded = app.workbench.load() ?: return@launch
+                _workbenchDict.value = loaded
+                val collapsed = WorkbenchDictionary.collapseImpliedDependencies(_draft.value.prompt, loaded)
+                if (collapsed != _draft.value.prompt) {
+                    edit { it.copy(prompt = collapsed) }
+                }
+            }
         }
         val again = listOfNotNull("참조 그림".takeIf { entry.info.refModes.isNotEmpty() }, "LoRA".takeIf { entry.info.loras.isNotEmpty() })
         val lost = listOfNotNull("크기".takeIf { size == null }, "모델".takeIf { model == null })

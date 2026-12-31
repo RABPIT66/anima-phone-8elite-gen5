@@ -1,5 +1,7 @@
 package app.anima.phone.ui
 
+import android.graphics.ImageDecoder
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,6 +38,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -56,6 +59,31 @@ fun rememberImage(file: File?, target: Int = Int.MAX_VALUE): State<ImageBitmap?>
         value = null
         if (file != null) value = withContext(Dispatchers.IO) { decodeImage(file, target) }?.asImageBitmap()
     }
+
+/** content:// 또는 file:// Uri의 그림을 지정 크기 이하 썸네일로 비동기 디코딩한다. */
+@Composable
+fun rememberUriImage(uri: Uri?, target: Int = 256): State<ImageBitmap?> {
+    val context = LocalContext.current
+    return produceState<ImageBitmap?>(null, uri, target) {
+        value = null
+        if (uri != null) {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (uri.scheme == "file") {
+                        uri.path?.let { decodeImage(File(it), target) }?.asImageBitmap()
+                    } else {
+                        val source = ImageDecoder.createSource(context.contentResolver, uri)
+                        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                            var sample = 1
+                            while (maxOf(info.size.width, info.size.height) / sample > target) sample *= 2
+                            decoder.setTargetSampleSize(sample)
+                        }.asImageBitmap()
+                    }
+                }.getOrNull()
+            }
+        }
+    }
+}
 
 @Composable
 fun TopBar(

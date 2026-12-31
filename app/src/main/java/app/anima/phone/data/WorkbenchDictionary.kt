@@ -92,14 +92,28 @@ class WorkbenchDictionary(
     val seedGroups: Map<String, SeedGroupRule>,
     val bucketWeights: Map<String, Double>,
 ) {
+    private class SearchRecord(
+        val item: WorkbenchTag,
+        val tagN: String,
+        val korN: String,
+        val aliasesN: List<String>,
+        val descN: String,
+        val detailN: String,
+        val ctxN: String,
+    )
+
     val allTags: List<WorkbenchTag> = groups.flatMap { it.allTags }
     private val byNorm: Map<String, WorkbenchTag>
     private val byPromptNorm: Map<String, WorkbenchTag>
     private val groupById: Map<String, WorkbenchGroup> = groups.associateBy { it.id }
+    private val searchRecords: List<SearchRecord>
+    private val searchRecordsByGroup: Map<String, List<SearchRecord>>
 
     init {
         val normMap = LinkedHashMap<String, WorkbenchTag>(allTags.size * 2)
         val promptMap = LinkedHashMap<String, WorkbenchTag>(allTags.size)
+        val recs = ArrayList<SearchRecord>(allTags.size)
+        val byGroup = HashMap<String, MutableList<SearchRecord>>(groups.size * 2)
         for (item in allTags) {
             normMap.putIfAbsent(normalizeTag(item.tag), item)
             if (!item.promptTag.isNullOrBlank()) {
@@ -107,9 +121,22 @@ class WorkbenchDictionary(
                 promptMap.putIfAbsent(pNorm, item)
                 if (!item.specialBackground) normMap.putIfAbsent(pNorm, item)
             }
+            val rec = SearchRecord(
+                item = item,
+                tagN = normalizeSearch(item.tag),
+                korN = normalizeSearch(item.korLabel),
+                aliasesN = item.aliases.map(::normalizeSearch),
+                descN = normalizeSearch(item.desc),
+                detailN = normalizeSearch(item.detail),
+                ctxN = normalizeSearch("${item.groupTitle} ${item.subgroupName}"),
+            )
+            recs.add(rec)
+            byGroup.getOrPut(item.groupId) { ArrayList() }.add(rec)
         }
         byNorm = normMap
         byPromptNorm = promptMap
+        searchRecords = recs
+        searchRecordsByGroup = byGroup
     }
 
     fun group(id: String): WorkbenchGroup? = groupById[id]
@@ -191,7 +218,7 @@ class WorkbenchDictionary(
     fun bucketWeight(bucketId: String, fallbackGroupId: String): Double =
         bucketWeights[bucketId]?.takeIf { it > 0 } ?: seedWeight(fallbackGroupId)
 
-    /** 영어 태그, 한글 제목, 동의어(search_tags), 설명, 카테고리 이름으로 검색한다. */
+    /** 영어 태그, 한글 제목, 동의어(search_tags), 설명, 카테고리 이름으로 검색한다(사전 정규화 인덱스 사용). */
     fun search(
         query: String,
         includeAdvanced: Boolean = false,
@@ -200,21 +227,26 @@ class WorkbenchDictionary(
         maxRank: Int = 6,
     ): List<WorkbenchTag> {
         val q = normalizeSearch(query)
-        val pool = (if (categoryId != null) groupById[categoryId]?.allTags.orEmpty() else allTags)
-            .filter { includeAdvanced || !it.advanced }
-        if (q.isEmpty()) return pool.take(limit)
+        val pool = if (categoryId != null) searchRecordsByGroup[categoryId].orEmpty() else searchRecords
+        if (q.isEmpty()) {
+            val out = ArrayList<WorkbenchTag>(minOf(limit, pool.size))
+            for (rec in pool) {
+                if (!includeAdvanced && rec.item.advanced) continue
+                out.add(rec.item)
+                if (out.size >= limit) break
+            }
+            return out
+        }
 
         val terms = q.split(' ').filter { it.isNotEmpty() }
         data class Scored(val item: WorkbenchTag, val rank: Int)
 
         val matched = ArrayList<Scored>()
-        for (item in pool) {
-            val tagN = normalizeSearch(item.tag)
-            val korN = normalizeSearch(item.korLabel)
-            val aliasesN = item.aliases.map(::normalizeSearch)
-            val descN = normalizeSearch(item.desc)
-            val detailN = normalizeSearch(item.detail)
-            val ctxN = normalizeSearch("${item.groupTitle} ${item.subgroupName}")
+        for (rec in pool) {
+            if (!includeAdvanced && rec.item.advanced) continue
+            val tagN = rec.tagN
+            val korN = rec.korN
+            val aliasesN = rec.aliasesN
 
             val rank = when {
                 tagN == q -> 0
@@ -223,10 +255,10 @@ class WorkbenchDictionary(
                 tagN.startsWith(q) || korN.startsWith(q) -> 3
                 aliasesN.any { it.startsWith(q) } -> 4
                 terms.all { t -> tagN.contains(t) || korN.contains(t) || aliasesN.any { it.contains(t) } } -> 5
-                terms.all { t -> descN.contains(t) || detailN.contains(t) || ctxN.contains(t) } -> 6
+                maxRank >= 6 && terms.all { t -> rec.descN.contains(t) || rec.detailN.contains(t) || rec.ctxN.contains(t) } -> 6
                 else -> -1
             }
-            if (rank in 0..maxRank) matched.add(Scored(item, rank))
+            if (rank in 0..maxRank) matched.add(Scored(rec.item, rank))
         }
         matched.sortWith(compareBy<Scored> { it.rank }.thenBy { it.item.tag.length }.thenBy { it.item.tag })
         return matched.take(limit).map { it.item }
@@ -255,13 +287,15 @@ class WorkbenchDictionary(
             "presenting" to "presenting own body",
             "legnth markings" to "length markings",
         )
+        private val BACKSLASH_PAREN_REGEX = Regex("""\\+(?=[()])""")
+        private val WHITESPACE_REGEX = Regex("""\s+""")
         private val GIRL_COUNT_REGEX = Regex("""^([1-5])girls?$""")
         private val BOY_COUNT_REGEX = Regex("""^([1-5])boys?$""")
 
         fun normalizeTag(raw: String): String =
-            raw.replace(Regex("""\\+(?=[()])"""), "")
+            raw.replace(BACKSLASH_PAREN_REGEX, "")
                 .replace('_', ' ')
-                .replace(Regex("""\s+"""), " ")
+                .replace(WHITESPACE_REGEX, " ")
                 .trim()
                 .lowercase()
 
@@ -289,10 +323,10 @@ class WorkbenchDictionary(
         }
 
         private fun normalizeSearch(raw: String): String =
-            raw.replace(Regex("""\\+(?=[()])"""), "")
+            raw.replace(BACKSLASH_PAREN_REGEX, "")
                 .replace('_', ' ')
                 .replace('#', ' ')
-                .replace(Regex("""\s+"""), " ")
+                .replace(WHITESPACE_REGEX, " ")
                 .trim()
                 .lowercase()
 
@@ -528,6 +562,57 @@ class WorkbenchDictionary(
                 out.add(tok)
             }
             val body = out.joinToString(", ")
+            return if (comments.isEmpty()) body else (comments + body).joinToString("\n")
+        }
+
+        /**
+         * 히스토리('이 설정으로 만들기')나 샘플 프롬프트처럼 이미 펼쳐진 프롬프트에서
+         * 다른 활성 부모 태그가 의존성으로 포함하는 하위 태그들을 제거해 부모 태그(+N 배지) 하나로 묶어 복원한다.
+         * 상호 의존 순환이 있더라도 부모 태그가 함께 사라지지 않도록 안전하게 처리한다.
+         */
+        fun collapseImpliedDependencies(
+            prompt: String,
+            dictionary: WorkbenchDictionary?,
+        ): String {
+            if (dictionary == null || prompt.isBlank()) return prompt
+            val comments = prompt.lines().filter { it.trimStart().startsWith("#") }
+            val tokens = splitPromptTokens(prompt)
+            if (tokens.size < 2) return prompt
+
+            val norms = tokens.map(::canonicalNorm)
+            val depsByNorm = HashMap<String, Set<String>>(tokens.size)
+            for (tok in tokens) {
+                val meta = dictionary.find(tok) ?: continue
+                if (meta.dependencies.isEmpty()) continue
+                val pNorm = canonicalNorm(meta.tag)
+                val deps = collectAllDependencies(meta, dictionary)
+                    .map(::canonicalNorm)
+                    .filter { it.isNotEmpty() && it != pNorm }
+                    .toSet()
+                if (deps.isNotEmpty()) depsByNorm[pNorm] = deps
+            }
+            if (depsByNorm.isEmpty()) return prompt
+
+            // 뒤쪽(구체적/상위) 태그부터 우선 유지하되, 이미 유지하기로 결정된 부모가 의존하는 하위 태그는 생략한다.
+            val keptNorms = HashSet<String>(tokens.size)
+            val impliedByKept = HashSet<String>()
+            // 1차: 다른 어떤 태그의 의존성도 아닌 최상위 부모 태그들을 먼저 유지
+            val allImplied = depsByNorm.values.flatten().toSet()
+            for (n in norms) {
+                if (n !in allImplied) {
+                    keptNorms.add(n)
+                    depsByNorm[n]?.let { impliedByKept.addAll(it) }
+                }
+            }
+            // 2차: 순환 의존 등으로 allImplied에 속했지만 아직 어떤 유지된 부모에도 포함되지 않은 태그만 유지
+            for (n in norms) {
+                if (n !in keptNorms && n !in impliedByKept) {
+                    keptNorms.add(n)
+                    depsByNorm[n]?.let { impliedByKept.addAll(it) }
+                }
+            }
+            val collapsed = tokens.filterIndexed { idx, _ -> norms[idx] in keptNorms }
+            val body = collapsed.joinToString(", ")
             return if (comments.isEmpty()) body else (comments + body).joinToString("\n")
         }
 
