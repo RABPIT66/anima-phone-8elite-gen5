@@ -1,7 +1,7 @@
 # Anima Elite v1.0.0 — Snapdragon 8 Elite Gen 5 Fork (`anima-phone-8elite-gen5`)
 [joykst96/anima-phone](https://github.com/joykst96/anima-phone)을 **Snapdragon 8 Elite Gen 5 (SM8850 / Hexagon HTP v81)** 기기용으로 포크·개선한 안드로이드 온디바이스 AI 이미지 생성 앱입니다.
 
-현재 **Galaxy S26 Ultra, Galaxy Z Fold 8, Galaxy Z Flip 8** 만 지원됩니다.
+현재 **Galaxy S26 Ultra, Galaxy Z Fold 8** 만 지원됩니다.
 26U기준 768급 이미지 1장 생성에 **15초** 소요됩니다.
 
 [Anima](https://huggingface.co/circlestone-labs/Anima) 2B 및 [WAI-ANIMA](https://huggingface.co/trapcard66/anima-2b-snapdragon-8elite-gen5/tree/main/WAI-ANIMA) 모델을 **폰 안의 NPU**로 직접 실행하며, Project Tagging Workbench의 **구조화 프롬프트 도감**, **실시간 공분산(Covariance)·리프트(Lift) 추천**, **표정 자동 추정/믹서**, 그리고 **카테고리 선택 인젝션이 가능한 WD(Kagami-24k) 온디바이스 태거**를 통합했습니다.
