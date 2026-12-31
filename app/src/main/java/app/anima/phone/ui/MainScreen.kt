@@ -302,14 +302,10 @@ fun MainScreen(
         PoseKeypoints.analyzePrompt(draft.prompt, dict, poseAnnotation, covEstimates)
     }
 
-    val topModelTitle = remember(caps, draft.modelId) {
-        caps?.chosen(draft)?.label?.ifBlank { null } ?: "Anima"
-    }
-
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().imePadding()) {
             TopBar(
-                topModelTitle,
+                "Anima Elite",
                 leading = {
                     IconButton(
                         onClick = {
@@ -1927,7 +1923,7 @@ private fun RightTagRail(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    "비우기",
+                    "초기화",
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
                     color = if (canClear) colors.error else colors.error.copy(alpha = 0.4f),
                     fontWeight = FontWeight.Bold,
@@ -1938,8 +1934,8 @@ private fun RightTagRail(
         if (confirmingClear) {
             AlertDialog(
                 onDismissRequest = { confirmingClear = false },
-                title = { Text("태그를 모두 지울까요?") },
-                text = { Text("현재 입력된 태그 ${totalCount}개가 모두 지워집니다.") },
+                title = { Text("태그를 초기화할까요?") },
+                text = { Text("현재 입력된 태그 ${totalCount}개가 모두 초기화됩니다.") },
                 confirmButton = {
                     TextButton(
                         onClick = {
@@ -1948,7 +1944,7 @@ private fun RightTagRail(
                         },
                         modifier = Modifier.testTag("confirmClearPromptTags"),
                     ) {
-                        Text("지우기", color = colors.error)
+                        Text("초기화", color = colors.error)
                     }
                 },
                 dismissButton = {
@@ -3193,20 +3189,33 @@ private fun GenerateBar(
             }
         }
 
-        // 생성 버튼 하단 시드 영역: 탭하면 시드 고정(빨간색) ↔ 랜덤(해제) 토글
+        // 생성 버튼 하단 시드 영역: 탭하면 시드 고정(빨간색) ↔ 해제(회색) 토글, 길게 누르면 시드 직접 입력 팝업
+        val haptic = LocalHapticFeedback.current
+        var editingSeed by remember { mutableStateOf(false) }
         val seedText = if (draft.seedFixed) {
             "시드: ${draft.seedText.ifEmpty { "-" }} (고정)"
         } else if (latest != null) {
-            "시드: 랜덤 · ${latest.info.seed}"
+            "시드: ${latest.info.seed}"
         } else {
-            "시드: 랜덤"
+            "시드: -"
         }
+        @OptIn(ExperimentalFoundationApi::class)
         Text(
             seedText,
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(6.dp))
-                .clickable(role = Role.Button) { vm.toggleSeedFooter(latest?.info?.seed) }
+                .combinedClickable(
+                    onClickLabel = if (draft.seedFixed) "시드 고정 해제" else "시드 고정",
+                    onLongClickLabel = "시드 직접 입력",
+                    role = Role.Button,
+                    onClick = { vm.toggleSeedFooter(latest?.info?.seed) },
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        vm.playSound(UiSound.SELECT)
+                        editingSeed = true
+                    },
+                )
                 .padding(top = 5.dp, bottom = 2.dp)
                 .testTag("seedFooter"),
             textAlign = TextAlign.Center,
@@ -3216,6 +3225,66 @@ private fun GenerateBar(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        if (editingSeed) {
+            var inputSeed by remember {
+                mutableStateOf(draft.seedText.ifEmpty { latest?.info?.seed?.toString().orEmpty() })
+            }
+            AlertDialog(
+                onDismissRequest = { editingSeed = false },
+                modifier = Modifier.testTag("seedInputDialog"),
+                title = { Text("시드 직접 입력") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = inputSeed,
+                            onValueChange = { inputSeed = it.filter(Char::isDigit).take(18) },
+                            modifier = Modifier.fillMaxWidth().testTag("seedInputField"),
+                            placeholder = { Text("숫자 시드 입력 (비우면 고정 해제)", style = MaterialTheme.typography.bodySmall) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                            shape = MaterialTheme.shapes.small,
+                            colors = fieldColors(),
+                        )
+                        if (draft.seedFixed) {
+                            Text(
+                                "고정 해제 (회색 랜덤)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.primary,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clickable {
+                                        editingSeed = false
+                                        vm.setSeedFixed(false)
+                                        vm.playSound(UiSound.CANCEL)
+                                    }
+                                    .padding(vertical = 2.dp)
+                                    .testTag("unfixSeedInDialog"),
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            editingSeed = false
+                            val digits = inputSeed.filter(Char::isDigit).take(18)
+                            if (digits.isEmpty()) {
+                                vm.setSeedFixed(false)
+                                vm.playSound(UiSound.CANCEL)
+                            } else {
+                                vm.setSeedText(digits)
+                                vm.setSeedFixed(true)
+                                vm.playSound(UiSound.ACTION)
+                            }
+                        },
+                        modifier = Modifier.testTag("confirmSeedInput"),
+                    ) { Text("고정") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { editingSeed = false }) { Text("취소") }
+                },
+            )
+        }
     }
 }
 

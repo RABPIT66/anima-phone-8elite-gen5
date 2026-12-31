@@ -42,7 +42,7 @@ open class AnimaApplication : Application() {
     val licenses by lazy { LicenseStore(assets) }
     val tags by lazy { TagStore(assets) }
     val workbench by lazy { WorkbenchDictionaryStore(assets) }
-    val samplePrompts by lazy { SamplePromptStore(assets) }
+    val samplePrompts by lazy { SamplePromptStore(assets, File(filesDir, "samples")) }
     val covariance by lazy { CovarianceStore(assets) }
     val poseDepth by lazy { PoseDepthStore(assets) }
     val poseKeypoints by lazy { PoseKeypointStore(assets) }

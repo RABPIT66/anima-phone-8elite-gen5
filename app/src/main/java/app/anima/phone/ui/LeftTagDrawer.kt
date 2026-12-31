@@ -1258,10 +1258,13 @@ private fun DrawerSamplesContent(
 ) {
     val colors = MaterialTheme.colorScheme
     val samples by vm.samplePrompts.collectAsStateWithLifecycle()
+    val draft by vm.draft.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
     var sampleQuery by rememberSaveable { mutableStateOf("") }
     var debouncedQuery by remember { mutableStateOf("") }
     var selectedCategory by rememberSaveable { mutableStateOf(SamplePrompt.CAT_ALL) }
+    var addDialogOpen by remember { mutableStateOf(false) }
+    var deletingSample by remember { mutableStateOf<SamplePrompt?>(null) }
 
     LaunchedEffect(Unit) { vm.ensureSamplesLoaded() }
     LaunchedEffect(sampleQuery) {
@@ -1299,7 +1302,7 @@ private fun DrawerSamplesContent(
     }
 
     Column(Modifier.fillMaxSize().testTag("drawerSamples")) {
-        // 상단 고정 영역: 검색 + 랜덤 + 2줄 카테고리 필터(기본제공: 전체/SFW/Sensual/NSFW/Extreme + 스타일: 복장/인도어/아웃도어/LIGHT)
+        // 상단 고정 영역: 검색 + 현재 프롬프트 추가(+) + 1줄 카테고리 필터(전체/SFW/Sensual/NSFW/Extreme)
         Column(
             Modifier
                 .fillMaxWidth()
@@ -1338,25 +1341,23 @@ private fun DrawerSamplesContent(
                 )
                 Box(
                     Modifier
-                        .height(38.dp)
+                        .size(38.dp)
                         .clip(MaterialTheme.shapes.small)
                         .background(colors.primaryContainer)
                         .border(1.dp, colors.primary.copy(alpha = 0.6f), MaterialTheme.shapes.small)
-                        .clickable(enabled = filtered.isNotEmpty()) {
-                            val pick = filtered.randomOrNull() ?: return@clickable
-                            vm.applySamplePrompt(pick, replace = true)
+                        .clickable {
+                            val hasTokens = WorkbenchDictionary.splitPromptTokens(draft.prompt).isNotEmpty()
+                            if (!hasTokens) {
+                                vm.playSound(UiSound.WARNING)
+                            } else {
+                                vm.playSound(UiSound.SELECT)
+                                addDialogOpen = true
+                            }
                         }
-                        .padding(horizontal = 9.dp)
-                        .testTag("sampleRandomBtn"),
+                        .testTag("sampleAddCurrentBtn"),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        "◇ 랜덤",
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
-                        color = colors.primary,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                    )
+                    Icon(painterResource(R.drawable.ic_add), "현재 프롬프트를 샘플로 추가", Modifier.size(18.dp), tint = colors.primary)
                 }
             }
 
@@ -1402,8 +1403,8 @@ private fun DrawerSamplesContent(
         HorizontalDivider(color = colors.outlineVariant)
 
         if (samples.isEmpty()) {
-            Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
-                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            Box(Modifier.weight(1f).fillMaxWidth().padding(16.dp), Alignment.Center) {
+                Text("저장된 샘플이 없습니다. 우측 상단 + 버튼으로 현재 프롬프트를 추가하세요.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
             }
         } else if (filtered.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth().padding(16.dp), Alignment.Center) {
@@ -1464,16 +1465,16 @@ private fun DrawerSamplesContent(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Box(
                                     Modifier
                                         .clip(RoundedCornerShape(6.dp))
                                         .border(1.dp, colors.outlineVariant, RoundedCornerShape(6.dp))
                                         .clickable { vm.applySamplePrompt(sample, replace = false) }
-                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                        .padding(horizontal = 6.dp, vertical = 3.dp)
                                         .testTag("sampleAdd:${sample.id}"),
                                 ) {
-                                    Text("+ 추가", style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp), color = colors.onSurface, fontWeight = FontWeight.Medium)
+                                    Text("+ 추가", style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.5.sp), color = colors.onSurface, fontWeight = FontWeight.Medium)
                                 }
                                 Box(
                                     Modifier
@@ -1481,10 +1482,24 @@ private fun DrawerSamplesContent(
                                         .background(colors.primaryContainer)
                                         .border(1.dp, colors.primary.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
                                         .clickable { vm.applySamplePrompt(sample, replace = true) }
-                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
                                         .testTag("sampleApply:${sample.id}"),
                                 ) {
-                                    Text("적용", style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp), color = colors.primary, fontWeight = FontWeight.Bold)
+                                    Text("적용", style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.5.sp), color = colors.primary, fontWeight = FontWeight.Bold)
+                                }
+                                Box(
+                                    Modifier
+                                        .size(22.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .border(1.dp, colors.error.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            vm.playSound(UiSound.WARNING)
+                                            deletingSample = sample
+                                        }
+                                        .testTag("sampleDelete:${sample.id}"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(painterResource(R.drawable.ic_close), "샘플 삭제", Modifier.size(12.dp), tint = colors.error)
                                 }
                             }
                         }
@@ -1514,6 +1529,105 @@ private fun DrawerSamplesContent(
                 item { Spacer(Modifier.height(10.dp)) }
             }
         }
+    }
+
+    // 현재 프롬프트를 샘플(와일드카드)에 추가하는 다이얼로그
+    if (addDialogOpen) {
+        val currentTokens = remember(draft.prompt) { WorkbenchDictionary.splitPromptTokens(draft.prompt) }
+        var newName by remember { mutableStateOf("") }
+        var newCat by remember {
+            mutableStateOf(if (selectedCategory == SamplePrompt.CAT_ALL) SamplePrompt.CAT_SFW else selectedCategory)
+        }
+        AlertDialog(
+            onDismissRequest = { addDialogOpen = false },
+            modifier = Modifier.testTag("addSampleDialog"),
+            title = { Text("현재 프롬프트를 샘플로 추가") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        modifier = Modifier.fillMaxWidth().testTag("newSampleNameInput"),
+                        placeholder = { Text(currentTokens.take(3).joinToString(" + ").ifEmpty { "샘플 이름" }, style = MaterialTheme.typography.bodySmall) },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodySmall,
+                        shape = MaterialTheme.shapes.small,
+                        colors = fieldColors(),
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for ((key, lbl) in listOf(
+                            SamplePrompt.CAT_SFW to "SFW",
+                            SamplePrompt.CAT_SENSUAL to "Sensual",
+                            SamplePrompt.CAT_NSFW to "NSFW",
+                            SamplePrompt.CAT_EXTREME to "Extreme",
+                        )) {
+                            val on = newCat == key
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (on) colors.primaryContainer else Color.Transparent)
+                                    .border(1.dp, if (on) colors.primary else colors.outlineVariant, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        vm.playSound(UiSound.SELECT)
+                                        newCat = key
+                                    }
+                                    .padding(vertical = 5.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    lbl,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                    color = if (on) colors.primary else colors.onSurfaceVariant,
+                                    fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        "태그 ${currentTokens.size}개: ${currentTokens.take(8).joinToString(", ")}${if (currentTokens.size > 8) " …" else ""}",
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                        color = colors.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        addDialogOpen = false
+                        vm.addCurrentPromptAsSample(newName, newCat)
+                    },
+                    modifier = Modifier.testTag("confirmAddSample"),
+                ) { Text("추가") }
+            },
+            dismissButton = {
+                TextButton(onClick = { addDialogOpen = false }) { Text("취소") }
+            },
+        )
+    }
+
+    // 샘플 삭제 전 확인 다이얼로그
+    deletingSample?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingSample = null },
+            modifier = Modifier.testTag("confirmDeleteSampleDialog"),
+            title = { Text("샘플을 삭제할까요?") },
+            text = { Text("'${target.name}' 샘플이 목록에서 삭제됩니다.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deletingSample = null
+                        vm.deleteSamplePrompt(target)
+                    },
+                    modifier = Modifier.testTag("confirmDeleteSample"),
+                ) { Text("삭제", color = colors.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingSample = null }) { Text("취소") }
+            },
+        )
     }
 }
 

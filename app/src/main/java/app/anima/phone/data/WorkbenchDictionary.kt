@@ -291,6 +291,26 @@ class WorkbenchDictionary(
         private val WHITESPACE_REGEX = Regex("""\s+""")
         private val GIRL_COUNT_REGEX = Regex("""^([1-5])girls?$""")
         private val BOY_COUNT_REGEX = Regex("""^([1-5])boys?$""")
+        private val PERSON_COUNT_TAGS = setOf("multiple girls", "multiple boys")
+        private val PERSON_AGE_TAGS = setOf(
+            "baby girl", "toddler girl", "kindy girl",
+            "js girl(low)", "js girl(up)", "jc girl", "jk girl", "adult girl", "mature girl",
+            "child girl", "child loli", "loli", "petite",
+            "baby boy", "toddler boy", "kindy boy",
+            "ds boy(low)", "ds boy(up)", "dc boy", "dk boy", "adult boy", "mature boy",
+            "child boy", "child shota", "shota", "short male",
+            "mature female", "milf", "mature male", "child", "toddler", "teen", "old man", "old woman",
+        )
+
+        /** 인물 나이 태그 여부 (female_age / male_age의 연령대 태그 및 해당 promptTag 포함, 인원 수 태그는 제외). */
+        fun isPersonAgeTag(rawTag: String, dictionary: WorkbenchDictionary?): Boolean {
+            val norm = canonicalNorm(rawTag.removePrefix("@"))
+            if (norm.isEmpty()) return false
+            if (GIRL_COUNT_REGEX.matches(norm) || BOY_COUNT_REGEX.matches(norm) || norm in PERSON_COUNT_TAGS) return false
+            if (norm in PERSON_AGE_TAGS) return true
+            val meta = dictionary?.find(rawTag) ?: return false
+            return meta.groupId == "people" && (meta.subgroupKey == "female_age" || meta.subgroupKey == "male_age")
+        }
 
         fun normalizeTag(raw: String): String =
             raw.replace(BACKSLASH_PAREN_REGEX, "")

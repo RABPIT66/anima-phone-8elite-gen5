@@ -185,38 +185,28 @@ class ExprChibiManifest(
         return ExprPreviewComposition(out, symbols)
     }
 
+    fun resolveMiniFaceComposition(
+        mood: String?,
+        eye: String,
+        mouth: String,
+        activeEffects: Set<String>,
+    ): ExprPreviewComposition {
+        val isBaseEye = eye == ExpressionEngine.NORMAL_NONE
+        val isNoMouth = mouth == ExpressionEngine.NORMAL_NONE
+        val previewEye = if (isBaseEye) ExpressionEngine.defaultEyeForMood(mood) else eye
+        val previewMouth = if (isNoMouth) null else mouth
+        val browId = ExpressionEngine.defaultBrowForMood(mood, previewEye)
+        return resolveLayers(mood, previewEye, previewMouth, browId, activeEffects)
+    }
+
     fun resolveMiniFaceLayers(
         mood: String?,
         eye: String,
         mouth: String,
         expectedBlush: String?,
     ): List<ExprLayerSpec> {
-        val isBaseEye = eye == ExpressionEngine.NORMAL_NONE
-        val isNoMouth = mouth == ExpressionEngine.NORMAL_NONE
-        val eyeForStats = if (isBaseEye) null else eye
-        val eyeKey = when {
-            !isBaseEye && eyeStates.containsKey(eye) -> eye
-            eye == "one_third_closed" && eyeStates.containsKey("half-closed eyes") -> "half-closed eyes"
-            else -> "__default__"
-        }
-        val eyeBucket = eyeStates[eyeKey] ?: eyeStates["__default__"].orEmpty()
-        val baseRel = eyeBucket["plain"] ?: base
-        val mouthRel = if (!isNoMouth && mouthLayers.containsKey(mouth)) mouthLayers.getValue(mouth) else defaultMouthLayer
-        val browId = ExpressionEngine.defaultBrowForMood(mood, eyeForStats)
-        val browRel = browLayers[browId] ?: defaultBrowLayer
-        val blushLayer = when {
-            expectedBlush == "full-face blush" && fx["full_face_blush"] != null -> ExprLayerSpec(fx.getValue("full_face_blush"), 1f)
-            expectedBlush == "ear blush" && (fx["ear_blush"] ?: fx["blush"]) != null -> ExprLayerSpec((fx["ear_blush"] ?: fx["blush"])!!, 1f)
-            expectedBlush == "nose blush" && (fx["nose_blush"] ?: fx["blush"]) != null -> ExprLayerSpec((fx["nose_blush"] ?: fx["blush"])!!, 1f)
-            expectedBlush == "blush" && fx["blush"] != null -> ExprLayerSpec(fx.getValue("blush"), 1f)
-            else -> null
-        }
-        return buildList(4) {
-            if (baseRel.isNotBlank()) add(ExprLayerSpec(baseRel, 1f))
-            if (blushLayer != null) add(blushLayer)
-            if (mouthRel.isNotBlank()) add(ExprLayerSpec(mouthRel, 1f))
-            if (browRel.isNotBlank()) add(ExprLayerSpec(browRel, 1f))
-        }
+        val fx = if (expectedBlush.isNullOrBlank()) emptySet() else setOf(expectedBlush)
+        return resolveMiniFaceComposition(mood, eye, mouth, fx).layers
     }
 
     companion object {
@@ -868,12 +858,11 @@ class ExpressionEngine(
         if (autoEyeOut != null) autoTags.add(autoEyeOut)
         if (autoMouthOut != null) autoTags.add(autoMouthOut)
 
-        val baseEyeExplicit = chosenEye == NORMAL_NONE || "eye" in mixerState.mutedSlots || mixerState.eyeOverride == NORMAL_NONE
+        // 워크벤치 expression-mixer-runtime.js와 동일: 눈 태그 미지정(기본 눈)이어도 분위기별 기본 눈모양(defaultEyeForMood)을 미리보기에 적용한다.
         val finalEye = when {
             userEye != null -> userEye
-            mixerState.eyeOverride == NORMAL_NONE -> null
+            mixerState.eyeOverride == NORMAL_NONE -> defaultEyeForMood(effMood)
             autoEyeOut != null -> autoEyeOut
-            baseEyeExplicit -> null
             else -> defaultEyeForMood(effMood)
         }
         val finalMouth = when {
@@ -1007,6 +996,7 @@ class ExpressionEngine(
                 "땀",
                 listOf(
                     FxSliderOption(null, "없음"),
+                    FxSliderOption("sweatdrop", "방울"),
                     FxSliderOption("sweat", "땀"),
                     FxSliderOption("very sweaty", "범벅"),
                 ),
@@ -1035,7 +1025,6 @@ class ExpressionEngine(
             AuxChipSpec("shaded face", "음영"),
         )
         val AUX_SYMBOLS = listOf(
-            AuxChipSpec("sweatdrop", "💧"),
             AuxChipSpec("spoken heart", "♥"),
             AuxChipSpec("spoken anger vein", "💢"),
             AuxChipSpec("spoken ellipsis", "…"),
@@ -1061,7 +1050,7 @@ class ExpressionEngine(
             "raised eyebrow" to "surprised",
         )
 
-        val REMOVED_EYES = setOf("narrowed eyes", "uneven eyes")
+        val REMOVED_EYES = setOf("uneven eyes")
         val REMOVED_MOODS = setOf("ahegao")
         val GENERIC_MOUTHS = setOf("open mouth", "closed mouth")
         val GENERIC_EYE_FALLBACKS = setOf("closed eyes")
@@ -1223,22 +1212,26 @@ class ExpressionEngine(
                         .filter { it != "crying with eyes open" && it != "fang" && it != "tears" }
                         .toMutableList()
                     if (gKey == "breath") list.removeAll { it == "puff of air" }
-                    if (gKey == "sweat") list.removeAll { it == "sweatdrop" }
+                    if (gKey == "sweat") {
+                        if ("sweatdrop" !in list) list.add(0, "sweatdrop")
+                    }
                     if (gKey == "blush") {
                         list.removeAll { it == "light blush" }
                         if ("ear blush" !in list) list.add("ear blush")
                     }
                     if (gKey == "symbol" || gKey == "symbols") {
+                        list.removeAll { it == "sweatdrop" }
                         if ("puff of air" !in list) list.add("puff of air")
-                        if ("sweatdrop" !in list) list.add("sweatdrop")
                     }
                     effectGroups[gKey] = list
                 }
             }
+            val sweatList = effectGroups.getOrPut("sweat") { mutableListOf() }
+            if ("sweatdrop" !in sweatList) sweatList.add(0, "sweatdrop")
             val symKey = if ("symbol" in effectGroups) "symbol" else "symbols"
             val symList = effectGroups.getOrPut(symKey) { mutableListOf() }
+            symList.removeAll { it == "sweatdrop" }
             if ("puff of air" !in symList) symList.add("puff of air")
-            if ("sweatdrop" !in symList) symList.add("sweatdrop")
 
             return ExpressionEngine(
                 totalRows = totalRows,

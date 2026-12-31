@@ -777,11 +777,11 @@ class AppInputTest : AppTest() {
         assertEquals(2, app.history.entries.value.size)
         assertEquals(seed, app.history.entries.value.first().info.seed)
 
-        // 다시 탭하면 시드 고정 해제(랜덤)
+        // 다시 탭하면 시드 고정 해제(회색)
         compose.onNodeWithTag("seedFooter").performClick()
         settle()
         assertFalse(app.drafts.load().seedFixed)
-        assertTrue(shows("시드: 랜덤"))
+        assertTrue(shows("시드: $seed") && !shows("(고정)") && !shows("랜덤"))
     }
 
     @Test fun `글이 잘렸으면 결과와 기록에 알린다`() {

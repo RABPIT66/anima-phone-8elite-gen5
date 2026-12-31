@@ -859,29 +859,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 워크벤치 기본제공 샘플 프롬프트를 적용(교체 또는 추가)한다. */
+    /**
+     * 워크벤치 기본제공/사용자 샘플 프롬프트를 적용(교체 또는 추가)한다.
+     * 기존 프롬프트의 캐릭터 태그와 인물 나이 태그는 변경하지 않고 계속 유지한다.
+     */
     fun applySamplePrompt(sample: SamplePrompt, replace: Boolean) {
         val dict = _workbenchDict.value ?: app.workbench.peek()
+        val kinds = _tagKinds.value
+        val favChars = _favoriteCharacters.value
+        val existing = WorkbenchDictionary.splitPromptTokens(_draft.value.prompt)
+
+        fun isCharacterToken(tok: String): Boolean {
+            val norm = WorkbenchDictionary.canonicalNorm(tok.removePrefix("@"))
+            return kinds[norm] == Tag.Kind.CHARACTER || norm in favChars
+        }
+
+        val preservedChars = existing.filter(::isCharacterToken)
+        val preservedAges = existing.filter { WorkbenchDictionary.isPersonAgeTag(it, dict) }
+        val hasPreservedAge = preservedAges.isNotEmpty()
+
+        val combined = ArrayList<String>(existing.size + sample.tags.size)
+        val seenNorms = HashSet<String>()
+        fun push(tok: String) {
+            val norm = WorkbenchDictionary.canonicalNorm(tok.removePrefix("@"))
+            if (norm.isNotEmpty() && seenNorms.add(norm)) combined.add(tok)
+        }
+
         if (replace) {
             _disabledDepParents.value = emptySet()
-            val collapsed = WorkbenchDictionary.collapseImpliedDependencies(sample.promptText, dict)
-            val sorted = dict?.sortPromptByCategory(collapsed, _tagKinds.value) ?: collapsed
+            for (tok in preservedChars) push(tok)
+            for (tok in preservedAges) push(tok)
+            for (tag in sample.tags) {
+                if (hasPreservedAge && WorkbenchDictionary.isPersonAgeTag(tag, dict)) continue
+                push(tag)
+            }
+            val collapsed = WorkbenchDictionary.collapseImpliedDependencies(combined.joinToString(", "), dict)
+            val sorted = dict?.sortPromptByCategory(collapsed, kinds) ?: collapsed
             setPrompt(sorted)
             playSound(UiSound.ACTION)
             say("샘플 '${sample.name}' 적용")
         } else {
-            val existing = WorkbenchDictionary.splitPromptTokens(_draft.value.prompt)
-            val existingNorms = existing.map(WorkbenchDictionary::canonicalNorm).toMutableSet()
-            val merged = existing.toMutableList()
+            for (tok in existing) push(tok)
             for (tag in sample.tags) {
-                val norm = WorkbenchDictionary.canonicalNorm(tag)
-                if (norm.isNotEmpty() && existingNorms.add(norm)) merged.add(tag)
+                if (hasPreservedAge && WorkbenchDictionary.isPersonAgeTag(tag, dict)) continue
+                push(tag)
             }
-            val collapsed = WorkbenchDictionary.collapseImpliedDependencies(merged.joinToString(", "), dict)
-            val sorted = dict?.sortPromptByCategory(collapsed, _tagKinds.value) ?: collapsed
+            val collapsed = WorkbenchDictionary.collapseImpliedDependencies(combined.joinToString(", "), dict)
+            val sorted = dict?.sortPromptByCategory(collapsed, kinds) ?: collapsed
             setPrompt(sorted)
             playSound(UiSound.SELECT)
             say("샘플 '${sample.name}' 추가")
+        }
+    }
+
+    /** 현재 프롬프트를 새 샘플(와일드카드) 항목으로 저장한다. */
+    fun addCurrentPromptAsSample(name: String, categoryKey: String) {
+        val tokens = WorkbenchDictionary.splitPromptTokens(_draft.value.prompt)
+        if (tokens.isEmpty()) {
+            playSound(UiSound.WARNING)
+            say("추가할 프롬프트 태그가 없습니다")
+            return
+        }
+        val cleanName = name.trim().ifEmpty { tokens.take(3).joinToString(" + ") }
+        viewModelScope.launch {
+            _samplePrompts.value = app.samplePrompts.addSample(cleanName, categoryKey, tokens)
+            playSound(UiSound.ACTION)
+            say("샘플 '$cleanName' 추가됨")
+        }
+    }
+
+    /** 샘플(와일드카드) 항목을 삭제한다. */
+    fun deleteSamplePrompt(sample: SamplePrompt) {
+        viewModelScope.launch {
+            _samplePrompts.value = app.samplePrompts.deleteSample(sample.id)
+            playSound(UiSound.CANCEL)
+            say("샘플 '${sample.name}' 삭제됨")
         }
     }
 

@@ -673,7 +673,7 @@ fun ExpressionMixerPanel(
                             pair = pair,
                             rank = rankIdx + 1,
                             mood = snap.effMood,
-                            contextTags = snap.contextTags,
+                            activeEffects = activeEffects,
                             engine = eng,
                             manifest = manifest,
                             translateTags = translateTags,
@@ -854,7 +854,7 @@ private fun RecommendedFaceCard(
     pair: ExpressionPair,
     rank: Int,
     mood: String?,
-    contextTags: List<String>,
+    activeEffects: Set<String>,
     engine: ExpressionEngine,
     manifest: app.anima.phone.data.ExprChibiManifest?,
     translateTags: Boolean,
@@ -866,11 +866,8 @@ private fun RecommendedFaceCard(
     val colors = MaterialTheme.colorScheme
     val isBaseEye = pair.eye == ExpressionEngine.NORMAL_NONE
     val isNoMouth = pair.mouth == ExpressionEngine.NORMAL_NONE
-    val expectedBlush = remember(mood, pair.eye, pair.mouth, contextTags) {
-        engine.predictExpectedBlush(mood, if (isBaseEye) null else pair.eye, if (isNoMouth) null else pair.mouth, contextTags)
-    }
-    val layers = remember(manifest, mood, pair.eye, pair.mouth, expectedBlush) {
-        manifest?.resolveMiniFaceLayers(mood, pair.eye, pair.mouth, expectedBlush).orEmpty()
+    val comp = remember(manifest, mood, pair.eye, pair.mouth, activeEffects) {
+        manifest?.resolveMiniFaceComposition(mood, pair.eye, pair.mouth, activeEffects)
     }
     val eyeLbl = if (isBaseEye) "기본 눈" else if (translateTags) engine.korOf(pair.eye) else pair.eye
     val mouthLbl = if (isNoMouth) "입 생략" else if (translateTags) engine.korOf(pair.mouth) else pair.mouth
@@ -892,10 +889,10 @@ private fun RecommendedFaceCard(
                 .aspectRatio(1f)
                 .clip(RoundedCornerShape(7.dp)),
         ) {
-            if (layers.isNotEmpty()) {
+            if (comp != null && comp.layers.isNotEmpty()) {
                 ExpressionFacePreview(
-                    layers = layers,
-                    symbols = emptySet(),
+                    layers = comp.layers,
+                    symbols = comp.symbols,
                     loadBitmap = loadBitmap,
                     modifier = Modifier.fillMaxSize(),
                     maxSide = 192,
@@ -945,26 +942,18 @@ fun RightRailAutoExpressionCard(
     val autoEnabled by vm.autoExpressionEnabled.collectAsStateWithLifecycle()
     val autoAccent = Color(0xFF9333EA)
 
+    val draft by vm.draft.collectAsStateWithLifecycle()
     val eng = engine
     val man = manifest
     val snap = snapshot
-    val miniLayers = remember(man, snap?.effMood, snap?.finalEye, snap?.finalMouth, snap?.mergedEffects) {
-        if (man == null || snap == null) emptyList()
-        else {
-            val expectedBlush = when {
-                "full-face blush" in snap.mergedEffects -> "full-face blush"
-                "ear blush" in snap.mergedEffects -> "ear blush"
-                "nose blush" in snap.mergedEffects -> "nose blush"
-                "blush" in snap.mergedEffects -> "blush"
-                else -> null
-            }
-            man.resolveMiniFaceLayers(
-                snap.effMood,
-                snap.finalEye ?: ExpressionEngine.NORMAL_NONE,
-                snap.finalMouth ?: ExpressionEngine.NORMAL_NONE,
-                expectedBlush,
-            )
-        }
+    val railActiveEffects = remember(snap, draft.prompt, eng, autoEnabled) {
+        if (snap == null || eng == null) emptySet()
+        else if (autoEnabled) snap.mergedEffects
+        else WorkbenchDictionary.parseNormalizedTags(draft.prompt).filterTo(LinkedHashSet()) { it in eng.allEffectTags }
+    }
+    val miniComp = remember(man, snap?.effMood, snap?.finalEye, snap?.finalMouth, snap?.finalBrow, railActiveEffects) {
+        if (man == null || snap == null) null
+        else man.resolveLayers(snap.effMood, snap.finalEye, snap.finalMouth, snap.finalBrow, railActiveEffects)
     }
 
     Column(
@@ -1020,10 +1009,10 @@ fun RightRailAutoExpressionCard(
                 .testTag("railOpenExprMixer"),
             contentAlignment = Alignment.Center,
         ) {
-            if (miniLayers.isNotEmpty()) {
+            if (miniComp != null && miniComp.layers.isNotEmpty()) {
                 ExpressionFacePreview(
-                    layers = miniLayers,
-                    symbols = emptySet(),
+                    layers = miniComp.layers,
+                    symbols = miniComp.symbols,
                     loadBitmap = { k, s -> vm.loadExprLayerBitmap(k, s) },
                     modifier = Modifier.fillMaxSize(),
                     maxSide = 256,

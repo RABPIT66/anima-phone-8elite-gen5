@@ -319,7 +319,7 @@ class S26UAndWorkbenchTest {
         assertTrue(WorkbenchDictionary.missingDependencies(added, dogeza).isEmpty())
         assertTrue(added.contains("kneeling"))
 
-        // 워크벤치 user_data/wildcards/templates.json 기본제공 샘플 프롬프트(74종) 파싱 검증
+        // 워크벤치 user_data/wildcards/templates.json 기본제공 샘플 프롬프트(74종) 파싱 + 추가/삭제 영속 저장 + 나이 태그 판별 검증
         val sampleJson = File("src/main/assets/sample_prompts.json").readText(Charsets.UTF_8)
         val samples = app.anima.phone.data.SamplePromptStore.parse(sampleJson)
         assertEquals(74, samples.size)
@@ -327,6 +327,39 @@ class S26UAndWorkbenchTest {
         assertEquals(12, samples.count { it.categoryKey == app.anima.phone.data.SamplePrompt.CAT_SENSUAL })
         assertEquals(42, samples.count { it.categoryKey == app.anima.phone.data.SamplePrompt.CAT_NSFW })
         assertEquals(10, samples.count { it.categoryKey == app.anima.phone.data.SamplePrompt.CAT_EXTREME })
+
+        val sampleDir = temp.newFolder("user_samples_test")
+        val sampleStore = app.anima.phone.data.SamplePromptStore(
+            ApplicationProvider.getApplicationContext<android.content.Context>().assets,
+            sampleDir,
+        )
+        runBlocking {
+            val before = sampleStore.load()
+            assertEquals(74, before.size)
+            val afterAdd = sampleStore.addSample("내 커스텀 샘플", app.anima.phone.data.SamplePrompt.CAT_SFW, listOf("1girl", "smile"))
+            assertEquals(75, afterAdd.size)
+            assertEquals("내 커스텀 샘플", afterAdd.first().name)
+            val afterDelUser = sampleStore.deleteSample(afterAdd.first().id)
+            assertEquals(74, afterDelUser.size)
+            val afterDelBuiltin = sampleStore.deleteSample(before.first().id)
+            assertEquals(73, afterDelBuiltin.size)
+        }
+        assertTrue("loli(JC girl promptTag)는 인물 나이 태그", WorkbenchDictionary.isPersonAgeTag("loli", dict))
+        assertTrue("petite(JK girl promptTag)는 인물 나이 태그", WorkbenchDictionary.isPersonAgeTag("petite", dict))
+        assertFalse("1girl은 인원 수 태그이지 나이 태그가 아님", WorkbenchDictionary.isPersonAgeTag("1girl", dict))
+
+        // 표정 버그 수정 검증: sweat 슬라이더 1단계 sweatdrop + naughty face 기본 눈(narrowed eyes) + 추천 카드 현재 효과 전용
+        val sweatSlider = app.anima.phone.data.ExpressionEngine.FX_SLIDERS.first { it.key == "sweat" }
+        assertEquals("sweatdrop", sweatSlider.options[1].tag)
+        val exprEngine = app.anima.phone.data.ExpressionEngine.parse(File("src/main/assets/expression_stats.json").readText(Charsets.UTF_8))
+        val exprManifest = app.anima.phone.data.ExprChibiManifest.parse(File("src/main/assets/expr_chibi_manifest.json").readText(Charsets.UTF_8))
+        val naughtySnap = exprEngine.computeSnapshot("1girl, naughty face", app.anima.phone.data.ExpressionMixerState(), autoExprEnabled = false, covariance = null, dict = dict)
+        assertEquals("naughty face 기본 눈모양은 narrowed eyes", "narrowed eyes", naughtySnap.finalEye)
+        val miniNoFx = exprManifest.resolveMiniFaceComposition("naughty face", app.anima.phone.data.ExpressionEngine.NORMAL_NONE, ":d", emptySet())
+        assertTrue("naughty face 추천 카드에 narrowed_eyes 레이어 적용", miniNoFx.layers.any { it.pakKey.contains("narrowed_eyes") })
+        assertFalse("현재 효과 없을 때 임의 홍조 레이어가 추가되지 않음", miniNoFx.layers.any { it.pakKey.contains("blush") })
+        val miniWithFx = exprManifest.resolveMiniFaceComposition("naughty face", app.anima.phone.data.ExpressionEngine.NORMAL_NONE, ":d", setOf("blush", "sweatdrop", "tearing up"))
+        assertTrue("현재 설정 중인 홍조/sweatdrop/눈물이 추천 카드에 반영됨", miniWithFx.layers.any { it.pakKey.contains("blush") } && miniWithFx.layers.any { it.pakKey.contains("sweatdrop") } && miniWithFx.layers.any { it.pakKey.contains("tearing_up") })
 
         // 비선형 CFG 단계 (1.0~2.0은 0.1 단위, 2.5~7.0은 0.5 단위) 및 경량 네거티브 검증
         assertEquals(21, app.anima.phone.data.Draft.CFG_STOPS.size)

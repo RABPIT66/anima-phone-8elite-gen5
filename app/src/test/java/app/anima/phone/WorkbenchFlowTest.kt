@@ -89,7 +89,7 @@ class WorkbenchFlowTest : AppTest() {
         assertFalse(showsTag("negative"))
         assertFalse(showsTag("openSettingsSummary"))
         assertTrue("이전 결과 히스토리 아이콘이 표시된다", showsTag("openHistory"))
-        assertTrue("좌측 상단에 현재 선택 모델명이 표시된다", shows("터보 0.2"))
+        assertTrue("좌측 상단에 앱 이름 Anima Elite가 표시된다", shows("Anima Elite"))
 
         // 캔버스에서 Depth 토글 + 자세 적용 + 키포인트 오버레이/범례 확인
         waitFor("캔버스 토글") { showsTag("canvasModeDepth") }
